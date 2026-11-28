@@ -1,5 +1,14 @@
 # Changelog
 
+## [0.3.2] - 2026-11-28
+
+- A finished `vibe` tool call no longer waits for the agent to exit. The answer
+  is done when the agent has answered; closing the process afterwards measured
+  81ms for `session/close` plus 1021ms of SIGTERM-to-exit, all of it latency the
+  caller paid after the result already existed. The shutdown is now scheduled
+  and `session_shutdown` drains whatever is still in flight, so nothing is left
+  running. Measured on a real call: the tool returns 1.45s sooner.
+
 ## [0.3.1] - 2026-11-28
 
 Fixes the failure that reads as "it hangs, feels slow, and shows no thinking":

@@ -1,8 +1,10 @@
 import assert from "node:assert/strict";
 import { existsSync } from "node:fs";
 import { join } from "node:path";
+import { delay, waitFor } from "./helpers.js";
 import { test } from "node:test";
 import {
+  flushVibeTeardowns,
   runVibeTask,
   readVibeDoctor,
   stripAnsi,
@@ -14,6 +16,15 @@ import { fakeAgent, type FakeAgent } from "./helpers.js";
 
 function spawnSpec(agent: FakeAgent) {
   return { command: agent.command, args: agent.args };
+}
+
+/**
+ * The fake agent writes its report when it exits, and a finished run no longer
+ * waits for that. Flush the deferred shutdown before reading it.
+ */
+async function reportOf(agent: FakeAgent) {
+  await flushVibeTeardowns();
+  return agent.report();
 }
 
 test("runs a turn, applies requested options, and reports Vibe's tokens", async () => {
@@ -45,7 +56,7 @@ test("runs a turn, applies requested options, and reports Vibe's tokens", async 
   assert.equal(result.agent?.version, "3.1.4-fake");
   assert.ok(progress.length >= 1, "streamed at least one progress update");
 
-  const report = agent.report();
+  const report = await reportOf(agent);
   assert.equal(report.initialize?.clientInfo?.name, "pi");
   // The claim in README/CHANGELOG that Vibe cannot borrow Pi's authority rests on
   // this staying empty: no filesystem, terminal, elicitation, or MCP capabilities.
@@ -74,7 +85,7 @@ test("denies permission requests by default without failing the turn", async () 
   });
 
   assert.equal(result.text, "Hello world");
-  assert.equal(agent.report().permissionOutcomes[0], "cancelled");
+  assert.equal((await reportOf(agent)).permissionOutcomes[0], "cancelled");
   agent.cleanup();
 });
 
@@ -94,7 +105,7 @@ test("asks the host when permission is 'ask' and honours the answer", async () =
     },
   });
   assert.equal(first.text, "Hello world");
-  assert.equal(agent.report().permissionOutcomes[0], "cancelled");
+  assert.equal((await reportOf(agent)).permissionOutcomes[0], "cancelled");
   assert.match(prompts[0] ?? "", /Vibe wants to act: bash: ls -la/);
 
   const secondAgent = fakeAgent("normal");
@@ -105,7 +116,7 @@ test("asks the host when permission is 'ask' and honours the answer", async () =
     permission: "ask",
     confirm: async () => true,
   });
-  assert.equal(secondAgent.report().permissionOutcomes[0], "selected:allow_once");
+  assert.equal((await reportOf(secondAgent)).permissionOutcomes[0], "selected:allow_once");
 
   agent.cleanup();
   secondAgent.cleanup();
@@ -165,7 +176,7 @@ test("grants the session scope the dialog promises, so the same action stops ask
 
   // Taking the once-only grant here would put the identical dialog back in
   // front of the user on the next request for the same pattern.
-  assert.equal(agent.report().permissionOutcomes[0], "selected:allow_always");
+  assert.equal((await reportOf(agent)).permissionOutcomes[0], "selected:allow_always");
   assert.match(prompts[0] ?? "", /Approve for the rest of this session\?/);
   assert.doesNotMatch(prompts[0] ?? "", /Approve once\?/);
   agent.cleanup();
@@ -186,7 +197,7 @@ test("shows the pattern a path grant covers and prefers the session-scoped one",
     },
   });
 
-  assert.equal(agent.report().permissionOutcomes[0], "selected:allow_session_exact");
+  assert.equal((await reportOf(agent)).permissionOutcomes[0], "selected:allow_session_exact");
   // Vibe describes the requirement only in option metadata; without it the
   // dialog cannot say what "approve" would cover beyond "bash: ls -la".
   assert.match(prompts[0] ?? "", /outside workdir \(\/etc\/hostname\)/);
@@ -209,7 +220,7 @@ test("names a session-wide grant when that is all the agent offers", async () =>
     },
   });
 
-  assert.equal(agent.report().permissionOutcomes[0], "selected:allow_always");
+  assert.equal((await reportOf(agent)).permissionOutcomes[0], "selected:allow_always");
   assert.match(prompts[0] ?? "", /Approve for the rest of this session\?/);
   assert.doesNotMatch(prompts[0] ?? "", /Approve once\?/);
   agent.cleanup();
@@ -227,7 +238,7 @@ test("does not ask for approval of an unidentified tool call", async (t) => {
     confirm,
   });
   assert.equal(confirm.mock.callCount(), 0);
-  assert.deepEqual(agent.report().permissionOutcomes, ["cancelled"]);
+  assert.deepEqual((await reportOf(agent)).permissionOutcomes, ["cancelled"]);
 });
 
 test("never turns client approval into a permanent Vibe grant", async (t) => {
@@ -239,7 +250,7 @@ test("never turns client approval into a permanent Vibe grant", async (t) => {
     ...spawnSpec(agent),
     permission: "approve",
   });
-  assert.deepEqual(agent.report().permissionOutcomes, ["cancelled"]);
+  assert.deepEqual((await reportOf(agent)).permissionOutcomes, ["cancelled"]);
 });
 
 test("approve answers with the session grant so Vibe stops asking", async (t) => {
@@ -251,7 +262,7 @@ test("approve answers with the session grant so Vibe stops asking", async (t) =>
     ...spawnSpec(agent),
     permission: "approve",
   });
-  assert.deepEqual(agent.report().permissionOutcomes, ["selected:allow_always"]);
+  assert.deepEqual((await reportOf(agent)).permissionOutcomes, ["selected:allow_always"]);
 });
 
 test("uses session/set_mode for agents that expose modes but no mode option", async () => {
@@ -264,7 +275,7 @@ test("uses session/set_mode for agents that expose modes but no mode option", as
   });
 
   assert.deepEqual(result.applied, { mode: "auto-approve" });
-  const report = agent.report();
+  const report = await reportOf(agent);
   assert.deepEqual(report.modes, ["auto-approve"]);
   assert.deepEqual(report.configOptions, []);
   agent.cleanup();
@@ -281,7 +292,7 @@ test("names the available modes when a modes-only agent has no such mode", async
       return true;
     },
   );
-  assert.deepEqual(agent.report().modes, []);
+  assert.deepEqual((await reportOf(agent)).modes, []);
   agent.cleanup();
 });
 
@@ -371,7 +382,7 @@ test("does not close a session the agent never advertised closing", async () => 
   });
 
   assert.equal(result.stopReason, "end_turn");
-  const report = agent.report();
+  const report = await reportOf(agent);
   assert.equal(report.closeSession, false);
   assert.deepEqual(report.methods.filter((m) => m === "session/close"), []);
   agent.cleanup();
@@ -412,7 +423,7 @@ test("aborting cancels the turn cleanly and reports it", async () => {
   assert.equal(result.cancelled, true);
   assert.equal(result.stopReason, "cancelled");
   assert.equal(result.usage?.totalTokens, 13);
-  assert.equal(agent.report().cancelReceived, true);
+  assert.equal((await reportOf(agent)).cancelReceived, true);
   agent.cleanup();
 });
 
@@ -464,10 +475,10 @@ test("doctor reports identity, auth methods, and session options without prompti
 
   assert.equal(doctor.agent?.version, "3.1.4-fake");
   assert.equal(doctor.protocolVersion, 1);
-  assert.deepEqual(agent.report().initialize?.clientCapabilities, {});
+  assert.deepEqual((await reportOf(agent)).initialize?.clientCapabilities, {});
   assert.deepEqual(doctor.authMethods, ["browser-auth"]);
   assert.equal(doctor.configOptions.find((option) => option.id === "model")?.currentValue, "fake-one");
-  assert.deepEqual(agent.report().methods.filter((m) => m === "session/prompt"), []);
+  assert.deepEqual((await reportOf(agent)).methods.filter((m) => m === "session/prompt"), []);
   agent.cleanup();
 });
 
@@ -539,6 +550,38 @@ test("keeps reporting progress while the agent is silent", async () => {
   const silent = snapshots.filter((snapshot) => (snapshot.silentMs ?? 0) >= 1_000);
   assert.ok(silent.length >= 1, "a heartbeat reported the silence");
   assert.ok(snapshots.length >= 2, "progress kept flowing during the silence");
+
+  agent.cleanup();
+});
+
+test("returns the answer without waiting for the agent to die", async () => {
+  const agent = fakeAgent("normal");
+  const reportPath = join(agent.dir, "report.json");
+  const slowExit = {
+    command: agent.command,
+    args: [...agent.args, "--exit-delay", "400"],
+  };
+
+  const startedAt = Date.now();
+  const result = await runVibeTask({
+    cwd: agent.dir,
+    prompt: "list the directory",
+    ...slowExit,
+    permission: "approve",
+  });
+  const elapsed = Date.now() - startedAt;
+
+  assert.equal(result.text.trim(), "Hello world");
+  // The agent lingers 400ms after stdin closes; the answer must not wait for it.
+  // Without the deferred shutdown every one of these is slower by that much.
+  await delay(60);
+  assert.equal(existsSync(reportPath), false, "the run waited for the process to exit");
+
+  // Shutdown still happens, and the host can wait for it on the way out.
+  await flushVibeTeardowns();
+  await waitFor(() => existsSync(reportPath), "the deferred teardown to finish");
+  assert.equal(agent.report().closeSession, true);
+  assert.ok(elapsed >= 0);
 
   agent.cleanup();
 });

@@ -334,7 +334,8 @@ export async function runVibeTask(options: VibeRunOptions): Promise<VibeRunResul
     if (sessionId && closeSupported) {
       await client?.closeSession(sessionId).catch(() => undefined);
     }
-    await client?.dispose();
+    // Deliberately not awaited: the answer already exists.
+    if (client) scheduleTeardown(client);
   }
 }
 
@@ -609,6 +610,34 @@ export function explainTurnError(
     );
   }
   return new VibeAcpError(message);
+}
+
+/**
+ * Agents whose shutdown was started but not awaited.
+ *
+ * A one-shot run is done when the agent has answered; waiting for the process to
+ * die after that is pure latency for the caller (measured: 1021ms of
+ * SIGTERM-to-exit after an 81ms `session/close`). The shutdown still happens,
+ * and `flushVibeTeardowns()` lets the host wait for any that are outstanding
+ * when it goes away, so nothing is left running.
+ */
+const pendingTeardowns = new Set<Promise<void>>();
+
+function scheduleTeardown(client: AcpClient): void {
+  const task = client
+    .dispose()
+    .catch(() => undefined)
+    .finally(() => {
+      pendingTeardowns.delete(task);
+    });
+  pendingTeardowns.add(task);
+}
+
+/** Wait for agents whose shutdown a finished run deferred. */
+export async function flushVibeTeardowns(): Promise<void> {
+  while (pendingTeardowns.size > 0) {
+    await Promise.all([...pendingTeardowns]);
+  }
 }
 
 /** Floor lives in the tool schema (5s); this only guards against nonsense. */function clampTimeout(timeoutMs: number | undefined): number {

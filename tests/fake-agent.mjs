@@ -27,6 +27,9 @@ if (spawnLog) {
 const initDelay = Number(flag("--init-delay") ?? 0);
 // Delay each turn's answer, so a caller can observe a declared silence window.
 const turnDelay = Number(flag("--turn-delay") ?? 0);
+// Delay shutdown after stdin closes, so a client that defers teardown is
+// observably different from one that waits for the process to die.
+const exitDelay = Number(flag("--exit-delay") ?? 0);
 
 const report = {
   behavior,
@@ -567,7 +570,12 @@ let closeDeadline = null;
 
 function maybeExit() {
   if (!closing) return;
-  if (outboundRequests.size === 0) process.exit(0);
+  if (outboundRequests.size !== 0) return;
+  if (exitDelay > 0) {
+    setTimeout(() => process.exit(0), exitDelay);
+    return;
+  }
+  process.exit(0);
 }
 
 reader.on("close", () => {

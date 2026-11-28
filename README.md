@@ -238,6 +238,9 @@ Vibe kept a different model or mode, the tool result says so.
   ~6.5s for a tool call and ~3s for the provider's first turn in a workspace.
   Progress is reported throughout, and later provider turns reuse the warm
   session and skip it.
+- A finished tool call returns its answer before the agent process has exited
+  (measured 1.45s of shutdown). `session_shutdown` waits for any shutdown still
+  in flight, so nothing is left behind.
 - Cancellation sends `session/cancel`, waits up to 5s for the agent to stop
   cleanly, then tears the process down. Cancelling during startup (before the
   turn begins) is honoured too, and reports a cancelled run rather than a

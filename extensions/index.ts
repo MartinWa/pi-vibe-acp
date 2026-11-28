@@ -18,6 +18,7 @@ import {
   type VibeToolDetails,
 } from "./lib/render.js";
 import {
+  flushVibeTeardowns,
   readVibeDoctor,
   runVibeTask,
   stripAnsi,
@@ -139,6 +140,9 @@ export default function (pi: ExtensionAPI) {
     activeUi = undefined;
     activeHasUI = false;
     await pool.reset();
+    // A finished `vibe` tool call returns before its agent has exited; wait for
+    // those rather than leaving processes behind on the way out.
+    await flushVibeTeardowns();
   });
 
   pi.registerProvider(provider);
