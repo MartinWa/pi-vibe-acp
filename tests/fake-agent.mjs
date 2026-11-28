@@ -6,7 +6,7 @@
  * occasionally badly-behaved) agent, and writes a JSON report on exit so tests
  * can assert what the client actually sent it.
  */
-import { writeFileSync } from "node:fs";
+import { appendFileSync, writeFileSync } from "node:fs";
 import { createInterface } from "node:readline";
 
 const argv = process.argv.slice(2);
@@ -17,6 +17,16 @@ const flag = (name) => {
 
 const behavior = flag("--behavior") ?? "normal";
 const reportPath = flag("--report");
+// One line per process this agent starts, so a test can prove a client reused
+// a warm agent instead of paying the handshake again.
+const spawnLog = flag("--spawn-log");
+if (spawnLog) {
+  appendFileSync(spawnLog, `${JSON.stringify({ pid: process.pid, behavior })}\n`);
+}
+// Delay the handshake response, to make an in-flight prewarm observable.
+const initDelay = Number(flag("--init-delay") ?? 0);
+// Delay each turn's answer, so a caller can observe a declared silence window.
+const turnDelay = Number(flag("--turn-delay") ?? 0);
 
 const report = {
   behavior,
@@ -74,7 +84,22 @@ const configOptions = () => [
   },
 ];
 
+// Thinking options are the agent's own advertisement, independent of what a
+// model claims to support, so tests can exercise a mismatch between the two.
+const thinkingLevelsFlag = flag("--thinking-levels");
+const thinkingCurrent = flag("--thinking-current");
 let options = configOptions();
+if (thinkingLevelsFlag || thinkingCurrent) {
+  options = options.map((option) => {
+    if (option.id !== "thinking") return option;
+    const values = thinkingLevelsFlag ? thinkingLevelsFlag.split(",") : option.options.map((o) => o.value);
+    return {
+      ...option,
+      currentValue: thinkingCurrent ?? option.currentValue,
+      options: values.map((value) => ({ value, name: value })),
+    };
+  });
+}
 let pendingPromptId = null;
 let pendingPromptSession = null;
 let permissionSequence = 0;
@@ -168,6 +193,14 @@ function requestPermission(sessionId, promptId) {
 }
 
 function finishTurn(promptId, sessionId) {
+  if (turnDelay > 0) {
+    setTimeout(() => finishTurnNow(promptId, sessionId), turnDelay);
+    return;
+  }
+  finishTurnNow(promptId, sessionId);
+}
+
+function finishTurnNow(promptId, sessionId) {
   update(sessionId, {
     sessionUpdate: "agent_message_chunk",
     content: { type: "text", text: "world" },
@@ -393,7 +426,7 @@ function handle(message) {
       report.initialize = message.params;
       report.clientCapabilities = message.params?.clientCapabilities ?? null;
       if (behavior === "hang-init") return;
-      respond(message.id, {
+      const initResult = {
         protocolVersion: 1,
         agentInfo: { name: "@mistralai/mistral-vibe", title: "Mistral Vibe", version: "3.1.4-fake" },
         agentCapabilities: {
@@ -402,7 +435,12 @@ function handle(message) {
           ...(behavior === "no-close" ? {} : { sessionCapabilities: { close: {} } }),
         },
         authMethods: [{ id: "browser-auth", name: "Sign in" }],
-      });
+      };
+      if (initDelay > 0) {
+        setTimeout(() => respond(message.id, initResult), initDelay);
+      } else {
+        respond(message.id, initResult);
+      }
       if (behavior === "ask-fs") {
         outboundRequests.set(700, "fs/read_text_file");
         send({

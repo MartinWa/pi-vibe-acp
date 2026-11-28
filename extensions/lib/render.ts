@@ -1,4 +1,5 @@
 import type { AcpUsage } from "./protocol.js";
+import type { VibeStage } from "./vibe.js";
 
 /** Model-facing and renderer-facing details for one `vibe` tool call. */
 export interface VibeToolDetails {
@@ -12,9 +13,17 @@ export interface VibeToolDetails {
   toolCalls: string[];
   applied: { mode?: string; model?: string; thinking?: string };
   thoughts?: number;
+  /** The model's reasoning so far, bounded; empty when the agent sends none. */
+  thinking?: string;
+  stage?: VibeStage;
+  /** Milliseconds since the agent last reported anything. */
+  silentMs?: number;
   durationMs?: number;
   truncated?: boolean;
 }
+
+/** Silence longer than this is worth naming: it is what a hang looks like. */
+const SILENT_NOTICE_MS = 5_000;
 
 export function formatTokens(count: number): string {
   if (!Number.isFinite(count) || count <= 0) return "0";
@@ -49,6 +58,21 @@ export function previewText(text: string, limit = 72): string {
 /** Collapsed status line, e.g. `vibe 2 tools · 12.4k in / 34 out · 8.2s`. */
 export function statusSummary(details: VibeToolDetails | undefined, isPartial: boolean): string {
   if (!details) return isPartial ? "starting…" : "done";
+  if (isPartial) {
+    // A partial result is the only thing on screen while Vibe works, so it has
+    // to say what is happening: `working…` for a minute is indistinguishable
+    // from a hung process.
+    const parts: string[] = [stageLabel(details.stage)];
+    if (details.toolCalls.length) {
+      parts.push(`${details.toolCalls.length} tool${details.toolCalls.length === 1 ? "" : "s"}`);
+    }
+    const partialUsage = formatUsage(details.usage);
+    if (partialUsage) parts.push(partialUsage);
+    if (details.silentMs !== undefined && details.silentMs >= SILENT_NOTICE_MS) {
+      parts.push(`silent ${formatDuration(details.silentMs)}`);
+    }
+    return `${parts.join(" · ")} …`;
+  }
   const parts: string[] = [];
   if (details.applied?.model) parts.push(details.applied.model);
   if (details.toolCalls.length) {
@@ -59,8 +83,23 @@ export function statusSummary(details: VibeToolDetails | undefined, isPartial: b
   const duration = formatDuration(details.durationMs);
   if (duration) parts.push(duration);
   if (details.stopReason && details.stopReason !== "end_turn") parts.push(details.stopReason);
-  if (isPartial) return parts.length ? `${parts.join(" · ")} …` : "working…";
   return parts.join(" · ") || "done";
+}
+
+function stageLabel(stage: VibeStage | undefined): string {
+  switch (stage) {
+    case "thinking":
+      return "thinking";
+    case "replying":
+      return "replying";
+    case "tools":
+      return "running tools";
+    case "done":
+      return "done";
+    case "starting":
+    default:
+      return "starting vibe-acp";
+  }
 }
 
 function trimZero(value: number): string {

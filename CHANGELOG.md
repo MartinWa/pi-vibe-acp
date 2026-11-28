@@ -1,5 +1,56 @@
 # Changelog
 
+## [0.3.1] - 2026-11-28
+
+Fixes the failure that reads as "it hangs, feels slow, and shows no thinking":
+both paths were silent while Vibe worked.
+
+- Stream the model's reasoning instead of discarding it. Reasoning arrives as
+  `agent_thought_chunk` seconds before any reply text, and the `vibe` tool
+  counted those chunks (`thoughts`) and threw the text away, so a long think was
+  a blank tool call. The reasoning is now kept (bounded) in
+  `details.thinking`, previewed in the pending line, and shown when the call is
+  expanded.
+- Say what is happening, the whole time. The pending call reports its stage
+  (`starting vibe-acp`, `thinking`, `running tools`, `replying`) and reports
+  silence (`silent 12s`) once nothing has arrived for 5s. A heartbeat keeps the
+  line alive through the cold-start handshake, which is where the dead air
+  actually is: 6.5s measured for a tool call, 3s for a provider's first turn in
+  a workspace.
+- Provider turns name their stage in the status bar (`vibe · starting`,
+  `vibe · thinking`, `vibe · replying`) and report a quiet agent every 10s
+  (`vibe · silent 40s`) instead of showing nothing until the first token.
+- A `timeoutSeconds` deadline now names the silence it ended ("no update from
+  the agent for 12m after agent_thought_chunk") instead of implying a slow
+  model that may still be working.
+
+Measured on a real 14.7s tool turn against Vibe 3.1.5: 37 progress updates where
+the previous build emitted one or two, the first at 0ms, with 56 reasoning
+chunks (3.3k characters) surfaced and the 6.5s cold-start gap reported as
+silence rather than as nothing.
+
+- Warm start: selecting a `vibe/*` model, or starting a session on one, opens
+  the agent in the background so the handshake (spawn, `initialize`,
+  `session/new`, first config write) no longer lands inside the first turn. A
+  turn adopts the prewarmed session instead of paying it again, concurrent
+  prewarms are deduplicated, a prewarm racing a turn still yields one agent, a
+  failed prewarm is silent, and a prewarm in flight when the pool resets cannot
+  resurrect a session. Switching to another provider closes the warm agent,
+  which costs 160-280 MB. `PI_VIBE_ACP_NO_PREWARM=1` opts out.
+- Snap a thinking level the model does not offer to the nearest one it does,
+  using Pi's own clamping rule, instead of sending nothing and leaving the agent
+  at whatever `~/.vibe/config.toml` persisted. Verified live: `--thinking
+  minimal` on `mistral-large-4-0` (low/medium/high) now sends `low`, where it
+  previously ran at the model's stored `medium`; the stored value is still
+  restored afterwards.
+- Measure silence from the prompt, not from the last thing the agent said.
+  Without the reset, the first status check of any turn that followed a pause
+  reported the pause: `vibe · silent 3m` half a second into a turn the agent had
+  not started thinking about.
+- `PI_VIBE_ACP_DEBUG=<path>` records handshake timings and every session
+  decision (adopt, reuse, rebuild, discard) as JSON lines, so a slow turn can be
+  diagnosed from a log instead of from memory.
+
 ## [0.3.0] - 2026-11-28
 
 - Stop opening a permission dialog for every action Vibe takes. Provider turns

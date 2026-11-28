@@ -90,3 +90,45 @@ test("statusSummary reports model, tools, tokens, and the stop reason", () => {
   assert.equal(statusSummary(undefined, true), "starting…");
   assert.equal(statusSummary(undefined, false), "done");
 });
+
+test("a pending turn names its stage and how long the agent has been silent", () => {
+  const thinking: VibeToolDetails = {
+    complete: false,
+    text: "",
+    toolCalls: [],
+    applied: {},
+    stage: "thinking",
+    thoughts: 12,
+    thinking: "weighing two approaches",
+    silentMs: 0,
+  };
+  assert.equal(statusSummary(thinking, true), "thinking …");
+
+  // Silence is the symptom being reported: without it a stalled agent and a
+  // thinking agent render identically.
+  assert.equal(statusSummary({ ...thinking, silentMs: 12_400 }, true), "thinking · silent 12.4s …");
+  assert.equal(
+    statusSummary({ ...thinking, stage: undefined, silentMs: 0 }, true),
+    "starting vibe-acp …",
+  );
+});
+
+test("registers the lifecycle hooks that keep a warm agent from lingering", () => {
+  const registered: string[] = [];
+  const host: Pick<ExtensionAPI, "on" | "registerProvider" | "registerTool" | "registerCommand"> = {
+    on: ((name: string) => {
+      registered.push(name);
+      return () => undefined;
+    }) as ExtensionAPI["on"],
+    registerProvider: (() => undefined) as ExtensionAPI["registerProvider"],
+    registerTool: (() => undefined) as ExtensionAPI["registerTool"],
+    registerCommand: () => undefined,
+  };
+  extension(host as ExtensionAPI);
+
+  // Without these, a selected `vibe/*` model pays its handshake inside the first
+  // turn, and a warm agent survives a switch to another provider.
+  assert.ok(registered.includes("session_start"));
+  assert.ok(registered.includes("model_select"));
+  assert.ok(registered.includes("session_shutdown"));
+});

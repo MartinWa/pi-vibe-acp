@@ -1,4 +1,5 @@
 import {
+  clampThinkingLevel,
   createAssistantMessageEventStream,
   createProvider,
   type Api,
@@ -7,6 +8,7 @@ import {
   type AuthContext,
   type Message,
   type Model,
+  type ModelThinkingLevel,
   type Provider,
   type ProviderEnv,
   type SimpleStreamOptions,
@@ -24,7 +26,8 @@ import {
   type VibeModel,
 } from "./provider-models.js";
 import { VibeSessionPool } from "./provider-session.js";
-import { previewText } from "./render.js";
+import { debugLog } from "./debug.js";
+import { formatDuration, previewText } from "./render.js";
 import { buildVibeSystemPrompt } from "./system-prompt.js";
 import { VIBE_PERMISSIONS, type VibePermission } from "./vibe.js";
 
@@ -87,10 +90,16 @@ function resolveThinkingLevel(
   // setting alone rather than overwriting a preference the user set in the CLI.
   if (!reasoning) return undefined;
   const mapped = model.thinkingLevelMap?.[reasoning];
-  // `null` marks a level this model does not offer, so there is nothing to send.
-  if (mapped === null) return undefined;
   if (typeof mapped === "string" && mapped) return mapped;
-  return reasoning;
+  // An explicit level this model does not offer used to send nothing, which
+  // left Vibe at whatever `~/.vibe/config.toml` persisted — so asking for
+  // "low" against a model that only has off/high ran at high. Snap to the
+  // nearest level the model does offer, the same way Pi clamps levels for its
+  // own providers, so the choice on screen is the choice that runs.
+  const snapped = clampThinkingLevel(model, reasoning as ModelThinkingLevel);
+  const snappedValue = model.thinkingLevelMap?.[snapped];
+  if (typeof snappedValue === "string" && snappedValue) return snappedValue;
+  return undefined;
 }
 
 /**
@@ -141,10 +150,79 @@ function emptyUsage(): AssistantMessage["usage"] {
 }
 
 export function createVibeProvider(deps: CreateVibeProviderOptions): Provider<typeof VIBE_API_ID> {
+  return createVibeRuntime(deps).provider;
+}
+
+/** The provider plus the prewarm hook the extension host schedules. */
+export function createVibeRuntime(deps: CreateVibeProviderOptions): {
+  provider: Provider<typeof VIBE_API_ID>;
+  prewarm: (model: Model<Api>) => Promise<void>;
+} {
   let lastProviderEnv: ProviderEnv | undefined;
   let discoveredIds: Set<string> | undefined;
 
   const mergedEnv = (): NodeJS.ProcessEnv => ({ ...process.env, ...lastProviderEnv });
+
+  /**
+   * Everything a turn needs from settings, environment, and the model.
+   *
+   * Shared by a real turn and by `prewarm`, so warming an agent cannot
+   * negotiate a different contract from the one the first turn will ask for.
+   */
+  const resolveRuntime = (
+    model: Model<Api>,
+    options?: SimpleStreamOptions,
+  ): {
+    env: NodeJS.ProcessEnv;
+    hasUI: boolean;
+    permission: VibePermission;
+    mode: string | undefined;
+    thinking: string | undefined;
+  } => {
+    const env = mergedEnv();
+    const settings = deps.getSettings();
+    const configuredPermission =
+      settings.permission ?? parsePermissionEnv(env.PI_VIBE_ACP_PERMISSION);
+    return {
+      env,
+      hasUI: deps.ui?.hasUI() ?? false,
+      // Same posture as Pi's own tools: no dialog per action. Vibe's policy
+      // (`mode`) decides what needs approval, and `/vibe permission ask`
+      // restores a per-pattern review when you want one.
+      permission: configuredPermission ?? "approve",
+      mode: settings.mode ?? (env.PI_VIBE_ACP_MODE?.trim() || undefined),
+      thinking: resolveThinkingLevel(model, options),
+    };
+  };
+
+  /**
+   * Open the agent for the selected model before the first turn asks for it.
+   *
+   * Nothing here prompts: spawn, `initialize`, `session/new`, and the first
+   * config write are all the handshake work that does not depend on the
+   * transcript, and it is the part the user otherwise waits through with
+   * nothing on screen.
+   */
+  const prewarm = (model: Model<Api>): Promise<void> => {
+    if (model.provider !== VIBE_PROVIDER_ID) return Promise.resolve();
+    const runtime = resolveRuntime(model);
+    return deps.pool.prewarm({
+      cwd: deps.getCwd(),
+      // No prompt yet: the session is created, not prompted. Capabilities are
+      // negotiated per toolset at `initialize`, and a prewarm cannot know the
+      // transcript's tools, so a bridged turn simply rebuilds its own.
+      messages: [],
+      model: model.id,
+      thinking: runtime.thinking,
+      mode: runtime.mode,
+      permission: runtime.permission,
+      command: runtime.env.VIBE_ACP_BIN,
+      args: deps.args,
+      env: runtime.env,
+      clientName: runtime.env.PI_VIBE_ACP_CLIENT_NAME ?? "pi",
+    });
+  };
+
   const discover = deps.discoverModels ?? discoverVibeModels;
   const checkAvailable = deps.checkAvailable ?? isVibeAcpAvailable;
 
@@ -209,19 +287,13 @@ export function createVibeProvider(deps: CreateVibeProviderOptions): Provider<ty
         return textIndex;
       };
 
+      const turnStartedAt = Date.now();
       try {
         stream.push({ type: "start", partial: output });
 
-        const env = mergedEnv();
-        const settings = deps.getSettings();
-        const hasUI = deps.ui?.hasUI() ?? false;
-        const configuredPermission = settings.permission ?? parsePermissionEnv(env.PI_VIBE_ACP_PERMISSION);
-        // Same posture as Pi's own tools: no dialog per action. Vibe's policy
-        // (`mode`) decides what needs approval, and `/vibe permission ask`
-        // restores a per-pattern review when you want one.
-        const permission: VibePermission = configuredPermission ?? "approve";
-        const mode = settings.mode ?? (env.PI_VIBE_ACP_MODE?.trim() || undefined);
-        const thinking = resolveThinkingLevel(model, options);
+        const runtime = resolveRuntime(model, options);
+        debugLog("turn.start", { model: model.id, thinking: runtime.thinking });
+        const { env, hasUI, permission, mode, thinking } = runtime;
         // Off by default: advertising a capability changes what the agent is
         // allowed to hand us, and vibe-acp 3.1.5 never delegates (see README).
         // Opting in is how a future agent, or a different one, gets Pi's tools.
@@ -234,6 +306,11 @@ export function createVibeProvider(deps: CreateVibeProviderOptions): Provider<ty
           ...(capabilities?.terminal ? ["bash"] : []),
         ];
         const systemPrompt = buildVibeSystemPrompt(context.messages, { delegated });
+
+        // Name the stage from the first moment: the run starts with a silent
+        // handshake that costs seconds, and an empty status bar over a still
+        // screen is what "it hangs" looks like.
+        setStatus("vibe · starting");
 
         const result = await deps.pool.runTurn({
           cwd: deps.getCwd(),
@@ -255,6 +332,8 @@ export function createVibeProvider(deps: CreateVibeProviderOptions): Provider<ty
               ? ({ title, message }) => deps.ui!.confirm!(title, message, { signal: dialogSignal })
               : undefined,
           onThinkingDelta: (delta) => {
+            // The first reasoning chunk is the end of the dead air at turn start.
+            if (thinkingIndex === -1) setStatus("vibe · thinking");
             const idx = ensureThinking();
             const block = output.content[idx] as { type: "thinking"; thinking: string };
             block.thinking += delta;
@@ -266,6 +345,7 @@ export function createVibeProvider(deps: CreateVibeProviderOptions): Provider<ty
             });
           },
           onTextDelta: (delta) => {
+            if (textIndex === -1) setStatus("vibe · replying");
             const idx = ensureText();
             const block = output.content[idx] as { type: "text"; text: string };
             block.text += delta;
@@ -279,9 +359,14 @@ export function createVibeProvider(deps: CreateVibeProviderOptions): Provider<ty
           onToolActivity: (title) => {
             setStatus(`vibe · ${previewText(title, 48)}`);
           },
+          onIdle: (silentMs) => {
+            const quiet = formatDuration(silentMs);
+            if (quiet) setStatus(`vibe · silent ${quiet}`);
+          },
         });
 
         setStatus(undefined);
+        debugLog("turn.answered", { model: model.id, ms: Date.now() - turnStartedAt });
 
         if (result.parks && result.parks.length > 0) {
           // Vibe asked Pi to act in its place. Emit the calls for real: Pi runs
@@ -374,7 +459,7 @@ export function createVibeProvider(deps: CreateVibeProviderOptions): Provider<ty
     return stream;
   }
 
-  return createProvider({
+  const provider = createProvider({
     id: VIBE_PROVIDER_ID,
     name: "Mistral Vibe (ACP)",
     baseUrl: VIBE_BASE_URL,
@@ -382,9 +467,12 @@ export function createVibeProvider(deps: CreateVibeProviderOptions): Provider<ty
       apiKey: {
         name: "Mistral Vibe CLI",
         async check({ ctx }) {
+          const startedAt = Date.now();
           lastProviderEnv = await readProviderEnv(ctx);
           const env = mergedEnv();
-          if (!checkAvailable(env.VIBE_ACP_BIN, env)) return undefined;
+          const available = checkAvailable(env.VIBE_ACP_BIN, env);
+          debugLog("auth.check", { ms: Date.now() - startedAt, available });
+          if (!available) return undefined;
           return {
             type: "api_key",
             source: "Mistral Vibe CLI",
@@ -404,6 +492,7 @@ export function createVibeProvider(deps: CreateVibeProviderOptions): Provider<ty
     },
     models: VIBE_FALLBACK_MODELS,
     async fetchModels({ signal }) {
+      const startedAt = Date.now();
       const env = mergedEnv();
       const models: VibeModel[] = await discover({
         cwd: deps.getCwd(),
@@ -416,6 +505,7 @@ export function createVibeProvider(deps: CreateVibeProviderOptions): Provider<ty
       if (models.length > 0) {
         discoveredIds = new Set(models.map((model) => model.id));
       }
+      debugLog("models.fetched", { ms: Date.now() - startedAt, count: models.length });
       return models;
     },
     filterModels(models) {
@@ -426,6 +516,7 @@ export function createVibeProvider(deps: CreateVibeProviderOptions): Provider<ty
       streamSimple: streamVibe,
     },
   });
+  return { provider, prewarm };
 }
 
 export { VIBE_API_ID, VIBE_PROVIDER_ID };

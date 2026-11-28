@@ -29,6 +29,7 @@ import {
   stripAnsi,
   type VibePermission,
 } from "./vibe.js";
+import { debugLog } from "./debug.js";
 
 export interface ConversationSyncState {
   systemPrompt: string;
@@ -62,6 +63,14 @@ export interface VibeProviderTurnOptions {
   onTextDelta?: (delta: string) => void;
   onThinkingDelta?: (delta: string) => void;
   onToolActivity?: (title: string) => void;
+  /**
+   * Called while the agent is silent, so a caller can show that time is passing.
+   * A turn that stops talking is indistinguishable from a hung process, and the
+   * only deadline is minutes away, so silence has to be reported.
+   */
+  onIdle?: (silentMs: number) => void;
+  /** How long a silence lasts before `onIdle` fires. Defaults to 10s. */
+  idleReportMs?: number;
 }
 
 export interface VibeProviderTurnResult {
@@ -127,6 +136,10 @@ interface WarmSession {
    * arrives on a later one.
    */
   pending?: { abort: AbortController; settled: Promise<SettledPrompt> };
+  /** When the agent last reported anything, so silence can be named. */
+  lastUpdateAt: number;
+  /** What it was last doing, for the same reason. */
+  lastStage?: string;
 }
 
 type SettledPrompt =
@@ -135,6 +148,9 @@ type SettledPrompt =
 
 /** How long a turn waits for sibling parks before handing them to Pi together. */
 const PARK_COLLECT_MS = 120;
+/** Silence longer than this is reported as silence rather than as activity. */
+const IDLE_REPORT_MS = 10_000;
+const IDLE_POLL_MS = 500;
 
 const DEFAULT_PROVIDER_TIMEOUT_MS = 900_000;
 /**
@@ -156,6 +172,10 @@ export class VibeSessionPool {
   private readonly sessions = new Map<string, WarmSession>();
   /** Per-workspace turn chain: one ACP session cannot serve two prompts at once. */
   private readonly queues = new Map<string, Promise<unknown>>();
+  /** Agents being opened ahead of a turn, so a request for the same cwd waits. */
+  private readonly prewarming = new Map<string, Promise<void>>();
+  /** Bumped by `reset()` so a prewarm that was in flight cannot resurrect a session. */
+  private epoch = 0;
 
   getStatus(cwd: string): WarmSessionInfo | undefined {
     const session = this.sessions.get(cwd);
@@ -170,14 +190,72 @@ export class VibeSessionPool {
 
   async reset(cwd?: string): Promise<void> {
     if (cwd !== undefined) {
+      this.epoch += 1;
       const session = this.sessions.get(cwd);
       this.sessions.delete(cwd);
       if (session) await disposeSession(session);
       return;
     }
+    this.epoch += 1;
     const all = [...this.sessions.values()];
     this.sessions.clear();
     await Promise.all(all.map((session) => disposeSession(session)));
+  }
+
+  /**
+   * Open the agent for a workspace before the first turn needs it.
+   *
+   * The handshake — spawn, `initialize`, `session/new`, first config write —
+   * costs seconds and produces no output, and without this it lands entirely
+   * inside the user's first turn. `session_start` and `model_select` know the
+   * model before any prompt exists, which is the whole opportunity.
+   *
+   * Failures are swallowed: warming is an optimization, never a reason to
+   * break a session.
+   */
+  prewarm(options: VibeProviderTurnOptions): Promise<void> {
+    const cwd = options.cwd;
+    if (this.sessions.has(cwd)) {
+      debugLog("prewarm.skipped", { cwd, reason: "session-exists", model: options.model });
+      return Promise.resolve();
+    }
+    // A turn owns this workspace: it will find the warm session or make one,
+    // and a second agent in the same cwd would race the first.
+    if (this.queues.has(cwd)) {
+      debugLog("prewarm.skipped", { cwd, reason: "turn-in-flight", model: options.model });
+      return Promise.resolve();
+    }
+    const inflight = this.prewarming.get(cwd);
+    if (inflight) return inflight;
+
+    debugLog("prewarm.start", { cwd, model: options.model, thinking: options.thinking });
+    const epoch = this.epoch;
+    const task = this.prewarmNow(options, epoch)
+      .catch(() => undefined)
+      .finally(() => {
+        if (this.prewarming.get(cwd) === task) this.prewarming.delete(cwd);
+      });
+    this.prewarming.set(cwd, task);
+    return task;
+  }
+
+  private async prewarmNow(options: VibeProviderTurnOptions, epoch: number): Promise<void> {
+    assertDirectory(options.cwd);
+    const startedAt = Date.now();
+    const session = await this.createSession(options, describeBridge(options.capabilities));
+    debugLog("prewarm.ready", { cwd: options.cwd, ms: Date.now() - startedAt });
+    // A reset, or a turn that opened its own agent while this one was starting,
+    // means this session is surplus. Dispose it rather than leak a process.
+    if (epoch !== this.epoch || this.sessions.has(options.cwd)) {
+      debugLog("prewarm.discarded", {
+        cwd: options.cwd,
+        staleEpoch: epoch !== this.epoch,
+        sessionTaken: this.sessions.has(options.cwd),
+      });
+      await disposeSession(session);
+      return;
+    }
+    this.sessions.set(options.cwd, session);
   }
 
   async runTurn(options: VibeProviderTurnOptions): Promise<VibeProviderTurnResult> {
@@ -188,6 +266,9 @@ export class VibeSessionPool {
     const previous = this.queues.get(options.cwd) ?? Promise.resolve();
     const turn = previous
       .catch(() => undefined)
+      // Adopt an agent that was opened ahead of this turn instead of paying the
+      // handshake a second time.
+      .then(() => this.prewarming.get(options.cwd))
       .then(() => this.runTurnNow(options));
     const settled = turn.catch(() => undefined);
     this.queues.set(options.cwd, settled);
@@ -233,14 +314,21 @@ export class VibeSessionPool {
 
     if (!session) {
       const current = this.sessions.get(options.cwd);
-      const canReuse =
-        current !== undefined &&
-        // A different tool set means a different delegation contract, which can
-        // only be negotiated at `initialize`.
-        current.bridgeKey === bridgeKey &&
-        canContinueSession(current, systemPrompt, options.messages);
+      // A different tool set means a different delegation contract, which can
+      // only be negotiated at `initialize`.
+      const compatible = current !== undefined && current.bridgeKey === bridgeKey;
+      // Opened ahead of the first turn and never prompted: there is no
+      // conversation to reconcile, so adopt the running agent and send a cold
+      // prompt. Disposing it here would throw away the handshake we prewarmed.
+      const idle = compatible && current.pending === undefined && current.sync === undefined;
+      const canReuse = compatible && canContinueSession(current, systemPrompt, options.messages);
 
-      if (canReuse && current.sync) {
+      if (idle && current) {
+        debugLog("session.adopt", { cwd: options.cwd, sessionId: current.sessionId });
+        session = current;
+        promptText = renderColdPrompt(systemPrompt, options.messages);
+      } else if (canReuse && current?.sync) {
+        debugLog("session.reuse", { cwd: options.cwd, sessionId: current.sessionId });
         session = current;
         reusedSession = true;
         const deltaMessages = options.messages.slice(current.sync.syncedInputCount + 1);
@@ -269,6 +357,20 @@ export class VibeSessionPool {
     session.active = {
       onUpdate: (update) => {
         const kind = update.sessionUpdate;
+        if (kind === "usage_update") {
+          const meta = readUsageMeta(update);
+          if (meta) {
+            latestUsage = mergeUsage(latestUsage, {
+              inputTokens: meta.promptTokens,
+              outputTokens: meta.completionTokens,
+              totalTokens: meta.totalTokens,
+              cachedReadTokens: meta.cachedTokens,
+            });
+          }
+          return;
+        }
+        session.lastUpdateAt = Date.now();
+        session.lastStage = kind;
         if (kind === "agent_message_chunk") {
           const chunk = stripAnsi(update.content?.text ?? "");
           if (!chunk) return;
@@ -288,17 +390,6 @@ export class VibeSessionPool {
           if (title && update.toolCallId) toolTitles.set(update.toolCallId, title);
           if (title) options.onToolActivity?.(title);
           return;
-        }
-        if (kind === "usage_update") {
-          const meta = readUsageMeta(update);
-          if (meta) {
-            latestUsage = mergeUsage(latestUsage, {
-              inputTokens: meta.promptTokens,
-              outputTokens: meta.completionTokens,
-              totalTokens: meta.totalTokens,
-              cachedReadTokens: meta.cachedTokens,
-            });
-          }
         }
       },
       onPermission: async (request) => {
@@ -349,7 +440,15 @@ export class VibeSessionPool {
       if (promptText !== undefined) {
         this.startPrompt(session, promptText, options);
       }
-      const boundary = await this.awaitBoundary(session, options);
+      // Silence is measured from the moment this turn starts waiting. Without
+      // this reset, the first check of any turn that follows a pause reports the
+      // pause as agent silence — `vibe · silent 3m` half a second into a turn the
+      // agent has not even started thinking about.
+      session.lastUpdateAt = Date.now();
+      session.lastStage = undefined;
+      const boundary = await this.withIdleReport(session, options, () =>
+        this.awaitBoundary(session, options),
+      );
       if (boundary.kind === "done") {
         // The request is finished, so the next turn is a new prompt rather than
         // a resume of this one.
@@ -412,7 +511,10 @@ export class VibeSessionPool {
       };
     } catch (error) {
       await this.dropSession(options.cwd, session);
-      throw explainTurnError(error, session.authMethodCount);
+      throw explainTurnError(error, session.authMethodCount, {
+        stage: session.lastStage,
+        silentMs: Date.now() - session.lastUpdateAt,
+      });
     } finally {
       session.active = undefined;
     }
@@ -447,6 +549,37 @@ export class VibeSessionPool {
           (error: unknown) => ({ ok: false as const, error }),
         ),
     };
+  }
+
+  /**
+   * Run `wait` while reporting silence.
+   *
+   * The turn deadline is fifteen minutes, so an agent that stops talking leaves
+   * the user staring at nothing for a quarter of an hour. Reporting the silence
+   * is what lets someone tell "still thinking" from "never coming back".
+   */
+  private async withIdleReport<T>(
+    session: WarmSession,
+    options: VibeProviderTurnOptions,
+    wait: () => Promise<T>,
+  ): Promise<T> {
+    const reportEvery = options.idleReportMs ?? IDLE_REPORT_MS;
+    if (!options.onIdle || reportEvery <= 0) return wait();
+    let reportedAt = 0;
+    const timer = setInterval(() => {
+      const now = Date.now();
+      const silent = now - session.lastUpdateAt;
+      if (silent < reportEvery || now - reportedAt < reportEvery) return;
+      reportedAt = now;
+      debugLog("idle.report", { silentMs: silent });
+      options.onIdle?.(silent);
+    }, Math.max(1, Math.min(IDLE_POLL_MS, reportEvery)));
+    timer.unref();
+    try {
+      return await wait();
+    } finally {
+      clearInterval(timer);
+    }
   }
 
   /** Wait for this turn to either finish or hand an action to Pi. */
@@ -634,6 +767,7 @@ export class VibeSessionPool {
         parks: new Map(),
         parkQueue: [],
         parkWaiters: [],
+        lastUpdateAt: Date.now(),
       };
       return sessionRef;
     } catch (error) {

@@ -2,7 +2,13 @@ import assert from "node:assert/strict";
 import { existsSync } from "node:fs";
 import { join } from "node:path";
 import { test } from "node:test";
-import { runVibeTask, readVibeDoctor, stripAnsi, VibeAcpError } from "../extensions/lib/vibe.js";
+import {
+  runVibeTask,
+  readVibeDoctor,
+  stripAnsi,
+  VibeAcpError,
+  type VibeProgress,
+} from "../extensions/lib/vibe.js";
 import { modelFacingText } from "../extensions/index.js";
 import { fakeAgent, type FakeAgent } from "./helpers.js";
 
@@ -410,7 +416,7 @@ test("aborting cancels the turn cleanly and reports it", async () => {
   agent.cleanup();
 });
 
-test("a turn timeout explains that Vibe may still be running", async () => {
+test("a turn timeout names the silence instead of blaming a long task", async () => {
   const agent = fakeAgent("hang");
   await assert.rejects(
     runVibeTask({
@@ -421,7 +427,10 @@ test("a turn timeout explains that Vibe may still be running", async () => {
     }),
     (error: unknown) => {
       assert.match((error as Error).message, /did not answer within 300ms/);
-      assert.match((error as Error).message, /keeps running inside Vibe/);
+      // A deadline that fires after total silence is not a slow model; the
+      // message has to say so, and say for how long.
+      assert.match((error as Error).message, /no update from the agent for \d+s/);
+      assert.match((error as Error).message, /stop the turn and retry/);
       return true;
     },
   );
@@ -471,4 +480,65 @@ test("doctor explains a missing binary the same way a run does", async () => {
       return true;
     },
   );
+});
+
+test("streams the model's reasoning instead of counting it silently", async () => {
+  const agent = fakeAgent("provider-multi");
+  const snapshots: VibeProgress[] = [];
+
+  const result = await runVibeTask({
+    cwd: agent.dir,
+    prompt: "explain the change",
+    ...spawnSpec(agent),
+    permission: "approve",
+    onProgress: (snapshot) => snapshots.push(snapshot),
+  });
+
+  // The turn is announced before the handshake, so the caller is never showing
+  // nothing while vibe-acp boots.
+  assert.equal(snapshots[0]?.stage, "starting");
+  // Reasoning arrives seconds before any text; it has to count as progress and
+  // carry the reasoning itself, or the tool call looks hung.
+  const reasoned = snapshots.filter((snapshot) => snapshot.stage === "thinking");
+  assert.ok(reasoned.length >= 1, "a reasoning chunk produced a progress update");
+  assert.match(reasoned.at(-1)?.thinking ?? "", /thinking turn 1/);
+  assert.equal(result.thoughts, 1);
+  assert.match(result.thinking ?? "", /thinking turn 1/);
+  assert.equal(result.stage, "done");
+
+  agent.cleanup();
+});
+
+test("keeps reporting progress while the agent is silent", async () => {
+  const agent = fakeAgent("hang");
+  const snapshots: VibeProgress[] = [];
+  const abort = new AbortController();
+  const timer = setTimeout(() => abort.abort(), 1_500);
+
+  try {
+    await runVibeTask({
+      cwd: agent.dir,
+      prompt: "never answered",
+      ...spawnSpec(agent),
+      permission: "approve",
+      // Bounded so this cannot stall for the real turn deadline if the
+      // heartbeat regresses.
+      timeoutMs: 3_000,
+      abortGraceMs: 50,
+      signal: abort.signal,
+      onProgress: (snapshot) => {
+        snapshots.push(snapshot);
+        // The heartbeat is what proves the run is alive rather than stuck.
+        if (snapshot.silentMs !== undefined && snapshot.silentMs >= 1_000) abort.abort();
+      },
+    });
+  } finally {
+    clearTimeout(timer);
+  }
+
+  const silent = snapshots.filter((snapshot) => (snapshot.silentMs ?? 0) >= 1_000);
+  assert.ok(silent.length >= 1, "a heartbeat reported the silence");
+  assert.ok(snapshots.length >= 2, "progress kept flowing during the silence");
+
+  agent.cleanup();
 });

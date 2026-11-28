@@ -4,7 +4,9 @@ import { StringEnum } from "@earendil-works/pi-ai";
 import { Text } from "@earendil-works/pi-tui";
 import { Type } from "typebox";
 import {
-  createVibeProvider,
+  createVibeRuntime,
+  VIBE_PROVIDER_ID,
+  type CreateVibeProviderOptions,
   type VibeProviderRuntimeSettings,
 } from "./lib/provider.js";
 import { VibeSessionPool } from "./lib/provider-session.js";
@@ -22,6 +24,7 @@ import {
   VIBE_PERMISSIONS,
   VibeAcpError,
   type VibePermission,
+  type VibeProgress,
   type VibeRunResult,
 } from "./lib/vibe.js";
 
@@ -86,11 +89,50 @@ export default function (pi: ExtensionAPI) {
   let activeUi: ExtensionUIContext | undefined;
   let activeHasUI = false;
 
+  const providerDeps: CreateVibeProviderOptions = {
+    pool,
+    getCwd: () => activeCwd,
+    getSettings: () => providerSettings,
+    ui: {
+      hasUI: () => activeHasUI,
+      confirm: (title, message, opts) =>
+        activeUi ? activeUi.confirm(title, message, opts) : Promise.resolve(false),
+      setStatus: (key, text) => activeUi?.setStatus(key, text),
+    },
+  };
+
+  /**
+   * Start the agent as soon as we know a `vibe/*` model is in use.
+   *
+   * The handshake is seconds of silence with nothing to show for it, and it is
+   * the one part of a turn that does not need the conversation. Warming it here
+   * moves that cost out of the first prompt. Failures are silent: a warm agent
+   * is an optimization.
+   */
+  const { provider, prewarm: prewarmModel } = createVibeRuntime(providerDeps);
+  const prewarm = (model: Parameters<typeof prewarmModel>[0] | undefined): void => {
+    if (!model) return;
+    // Escape hatch for measuring and for agents that dislike a warm process.
+    if (process.env.PI_VIBE_ACP_NO_PREWARM?.trim() === "1") return;
+    void prewarmModel(model).catch(() => undefined);
+  };
+
   pi.on("session_start", async (_event, ctx) => {
     activeCwd = ctx.cwd;
     activeUi = ctx.ui;
     activeHasUI = ctx.hasUI;
     await pool.reset();
+    prewarm(ctx.model);
+  });
+
+  pi.on("model_select", async (event) => {
+    if (event.model?.provider !== VIBE_PROVIDER_ID) {
+      // Switched away from Vibe: a warm agent is 160-280 MB and nothing is going
+      // to prompt it, so close it rather than hold it for the rest of the session.
+      await pool.reset();
+      return;
+    }
+    prewarm(event.model);
   });
 
   pi.on("session_shutdown", async () => {
@@ -99,19 +141,7 @@ export default function (pi: ExtensionAPI) {
     await pool.reset();
   });
 
-  pi.registerProvider(
-    createVibeProvider({
-      pool,
-      getCwd: () => activeCwd,
-      getSettings: () => providerSettings,
-      ui: {
-        hasUI: () => activeHasUI,
-        confirm: (title, message, opts) =>
-          activeUi ? activeUi.confirm(title, message, opts) : Promise.resolve(false),
-        setStatus: (key, text) => activeUi?.setStatus(key, text),
-      },
-    }),
-  );
+  pi.registerProvider(provider);
 
   pi.registerTool({
     name: "vibe",
@@ -142,6 +172,7 @@ export default function (pi: ExtensionAPI) {
         text: "",
         toolCalls: [],
         applied: {},
+        stage: "starting",
       };
 
       if (permission === "ask" && !ctx.hasUI) {
@@ -168,13 +199,17 @@ export default function (pi: ExtensionAPI) {
           onProgress: (progress) => {
             onUpdate?.({
               content: [
-                { type: "text", text: progress.text || "Vibe is working…" },
+                { type: "text", text: progress.text || thinkingTail(progress) || "Vibe is starting…" },
               ],
               details: {
                 ...base,
                 text: progress.text,
                 toolCalls: progress.toolCalls,
                 usage: progress.usage,
+                thinking: progress.thinking,
+                thoughts: progress.thoughts,
+                stage: progress.stage,
+                silentMs: progress.silentMs,
               },
             });
           },
@@ -200,6 +235,8 @@ export default function (pi: ExtensionAPI) {
         toolCalls: result.toolCalls,
         applied: result.applied,
         thoughts: result.thoughts,
+        thinking: result.thinking,
+        stage: "done",
         durationMs: result.durationMs,
         truncated: result.truncated,
       };
@@ -224,7 +261,12 @@ export default function (pi: ExtensionAPI) {
       const details = result.details as VibeToolDetails | undefined;
       if (isPartial) {
         const text = (context.lastComponent as Text | undefined) ?? new Text("", 0, 0);
-        text.setText(theme.fg("warning", statusSummary(details, true)));
+        const lines = [theme.fg("warning", statusSummary(details, true))];
+        // Expanded, show the reasoning as it arrives: that is the only sign of
+        // life during a long think, and it is what `thoughts` was counting.
+        const reasoning = expanded ? previewText(details?.thinking ?? "", 600) : "";
+        if (reasoning) lines.push(theme.fg("dim", `  ${reasoning}`));
+        text.setText(lines.join("\n"));
         return text;
       }
 
@@ -243,6 +285,11 @@ export default function (pi: ExtensionAPI) {
       const text = context.isError
         ? stripAnsi(result.content.map((item) => item.type === "text" ? item.text : "").filter(Boolean).join("\n"))
         : details?.text ?? "";
+      if (expanded && details?.thinking) {
+        const reasoning = details.thinking.trim();
+        const body = reasoning.length > 1_500 ? `…${reasoning.slice(-1_500)}` : reasoning;
+        lines.push(theme.fg("dim", body));
+      }
       if (text) {
         const limit = expanded ? 4_000 : 400;
         const body = text.length > limit ? `${text.slice(0, limit).trimEnd()}…` : text;
@@ -393,6 +440,13 @@ export function modelFacingText(result: VibeRunResult): string {
 
 function tail(notes: string[]): string {
   return notes.length ? `\n\n[${notes.join("; ")}]` : "";
+}
+
+/** Last line of reasoning, shown while Vibe has not written a reply yet. */
+function thinkingTail(progress: VibeProgress): string {
+  const reasoning = progress.thinking?.trim() ?? "";
+  if (!reasoning) return "";
+  return `thinking: ${previewText(reasoning, 160)}`;
 }
 
 function resolveCwd(requested: string | undefined, fallback: string): string {

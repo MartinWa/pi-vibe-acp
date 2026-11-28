@@ -25,7 +25,7 @@ import {
   subtractUsage,
   VibeSessionPool,
 } from "../extensions/lib/provider-session.js";
-import { FAKE_AGENT } from "./helpers.js";
+import { delay, FAKE_AGENT } from "./helpers.js";
 
 function withTempDir(fn: (dir: string) => Promise<void> | void) {
   return async () => {
@@ -512,3 +512,307 @@ test("provider auth check hides provider when vibe-acp is missing", async () => 
   });
   assert.equal(status, undefined);
 });
+
+test("provider names the stage and turns silence into a visible status", withTempDir(async (dir) => {
+  const reportPath = join(dir, "report.json");
+  const pool = new VibeSessionPool();
+  const statuses: Array<string | undefined> = [];
+
+  const provider = createVibeProvider({
+    pool,
+    getCwd: () => dir,
+    getSettings: () => ({ permission: "deny" }),
+    ui: {
+      hasUI: () => false,
+      setStatus: (_key, text) => statuses.push(text),
+    },
+    args: [FAKE_AGENT, "--behavior", "provider-multi", "--report", reportPath],
+  });
+  await provider.auth.apiKey!.resolve({
+    ctx: authCtx({ VIBE_ACP_BIN: process.execPath }),
+    signal: new AbortController().signal,
+  });
+
+  // Reasoning is the first thing Vibe produces; before it there is only silence.
+  await collectEvents(
+    provider.streamSimple!(fakeModel("fake-one"), transcript([
+      systemMessage("Stay brief."),
+      userMessage("First question"),
+    ]), { reasoning: "high" }),
+  );
+
+  assert.equal(statuses[0], "vibe · starting", "status is named before the handshake completes");
+  assert.ok(statuses.includes("vibe · thinking"), "reasoning changes the status");
+  assert.ok(statuses.includes("vibe · replying"), "text changes the status");
+  await pool.reset();
+}));
+
+test("pool reports a silent agent instead of waiting out the deadline", withTempDir(async (dir) => {
+  const pool = new VibeSessionPool();
+  const idles: number[] = [];
+  const abort = new AbortController();
+
+  const result = await pool.runTurn({
+    cwd: dir,
+    messages: [systemMessage("Stay brief."), userMessage("Do it")],
+    model: "fake-one",
+    permission: "deny",
+    command: process.execPath,
+    args: [FAKE_AGENT, "--behavior", "hang", "--report", join(dir, "report.json")],
+    // Bounded so a regression against the old tree fails in seconds instead of
+    // sitting out the real fifteen-minute turn deadline.
+    timeoutMs: 3_000,
+    idleReportMs: 40,
+    abortGraceMs: 50,
+    onIdle: (silentMs) => {
+      idles.push(silentMs);
+      abort.abort();
+    },
+    signal: abort.signal,
+  });
+
+  assert.ok(idles.length >= 1, "onIdle fired while the agent said nothing");
+  assert.ok(idles[0]! >= 40, `silentMs should reflect the silence, got ${idles[0]}`);
+  assert.equal(result.cancelled, true);
+  await pool.reset();
+}));
+
+function spawnCount(path: string): number {
+  try {
+    return readFileSync(path, "utf8").trim().split("\n").filter(Boolean).length;
+  } catch {
+    return 0;
+  }
+}
+
+test("prewarm opens the agent once and the first turn adopts it", withTempDir(async (dir) => {
+  const spawnLog = join(dir, "spawns.log");
+  const pool = new VibeSessionPool();
+  const spec = {
+    cwd: dir,
+    messages: [] as Message[],
+    model: "fake-one",
+    permission: "deny" as const,
+    command: process.execPath,
+    args: [FAKE_AGENT, "--behavior", "provider-multi", "--report", join(dir, "report.json"), "--spawn-log", spawnLog],
+  };
+
+  try {
+    await pool.prewarm(spec);
+    assert.equal(spawnCount(spawnLog), 1, "prewarm started an agent");
+    const warm = pool.getStatus(dir);
+    assert.ok(warm, "prewarm left a session ready");
+
+    // Two prewarms in the same workspace must not open two agents.
+    await pool.prewarm(spec);
+    assert.equal(spawnCount(spawnLog), 1);
+
+    const result = await pool.runTurn({
+      ...spec,
+      messages: [systemMessage("Stay brief."), userMessage("First question")],
+    });
+
+    // The turn used the prewarmed agent: no second handshake, same session.
+    assert.equal(spawnCount(spawnLog), 1, "the turn paid the handshake a second time");
+    assert.equal(pool.getStatus(dir)?.sessionId, warm.sessionId);
+    assert.match(result.text, /reply 1:/);
+  } finally {
+    // A failed assertion must not leave an agent holding the event loop open.
+    await pool.reset();
+  }
+}));
+
+test("prewarm and turn racing still use one agent", withTempDir(async (dir) => {
+  const spawnLog = join(dir, "spawns.log");
+  const pool = new VibeSessionPool();
+  const spec = {
+    cwd: dir,
+    messages: [systemMessage("Stay brief."), userMessage("First question")] as Message[],
+    model: "fake-one",
+    permission: "deny" as const,
+    command: process.execPath,
+    // Slow handshake so the turn provably starts while the prewarm is open.
+    args: [
+      FAKE_AGENT,
+      "--behavior",
+      "provider-multi",
+      "--report",
+      join(dir, "report.json"),
+      "--spawn-log",
+      spawnLog,
+      "--init-delay",
+      "120",
+    ],
+  };
+
+  try {
+    const warming = pool.prewarm(spec);
+    const turn = pool.runTurn(spec);
+    await Promise.all([warming, turn]);
+    assert.equal(spawnCount(spawnLog), 1, "the race opened two agents");
+  } finally {
+    await pool.reset();
+  }
+}));
+
+test("a failed prewarm is silent and leaves no session behind", withTempDir(async (dir) => {
+  const pool = new VibeSessionPool();
+  try {
+    await pool.prewarm({
+      cwd: dir,
+      messages: [],
+      model: "fake-one",
+      permission: "deny",
+      command: join(dir, "definitely-not-a-binary"),
+    });
+    assert.equal(pool.getStatus(dir), undefined);
+  } finally {
+    await pool.reset();
+  }
+}));
+
+test("reset during a prewarm does not resurrect the session", withTempDir(async (dir) => {
+  const pool = new VibeSessionPool();
+  const warming = pool.prewarm({
+    cwd: dir,
+    messages: [],
+    model: "fake-one",
+    permission: "deny",
+    command: process.execPath,
+    args: [FAKE_AGENT, "--behavior", "normal", "--report", join(dir, "report.json"), "--init-delay", "80"],
+  });
+  try {
+    await pool.reset();
+    await warming;
+    assert.equal(pool.getStatus(dir), undefined, "a session outlived the reset that cancelled it");
+  } finally {
+    await pool.reset();
+  }
+}));
+
+test("an unsupported thinking level snaps to one the model offers", withTempDir(async (dir) => {
+  const reportPath = join(dir, "report.json");
+  const pool = new VibeSessionPool();
+  const provider = createVibeProvider({
+    pool,
+    getCwd: () => dir,
+    getSettings: () => ({ permission: "deny" }),
+    ui: { hasUI: () => false },
+    args: [FAKE_AGENT, "--behavior", "provider-multi", "--report", reportPath],
+  });
+  await provider.auth.apiKey!.resolve({
+    ctx: authCtx({ VIBE_ACP_BIN: process.execPath }),
+    signal: new AbortController().signal,
+  });
+
+  // The fake agent offers off/low/high, so "medium" is not a level it has. It
+  // used to send nothing, which left Vibe at whatever config.toml persisted.
+  const model = fakeModel("fake-one");
+  await collectEvents(
+    provider.streamSimple!(model, transcript([systemMessage("Stay brief."), userMessage("Q")]), {
+      reasoning: "medium",
+    }),
+  );
+
+  await pool.reset();
+  const configs: Array<{ configId: string; value: string }> =
+    JSON.parse(readFileSync(reportPath, "utf8")).configOptions;
+  assert.deepEqual(
+    configs.find((option) => option.configId === "thinking"),
+    { configId: "thinking", value: "high" },
+    "medium must snap to a level the model offers, not vanish",
+  );
+}));
+
+test("a level the model lacks snaps down or up instead of deferring to Vibe's config", withTempDir(async (dir) => {
+  const reportPath = join(dir, "report.json");
+  const pool = new VibeSessionPool();
+  const provider = createVibeProvider({
+    pool,
+    getCwd: () => dir,
+    getSettings: () => ({ permission: "deny" }),
+    ui: { hasUI: () => false },
+    args: [
+      FAKE_AGENT,
+      "--behavior",
+      "provider-multi",
+      "--report",
+      reportPath,
+      // Vibe's own config sits at "high" and the agent offers low/medium/high;
+      // the model below offers the same three, so nothing is snapped away as
+      // unsupported by the agent — only Pi's "minimal" needs snapping.
+      "--thinking-levels",
+      "low,medium,high",
+      "--thinking-current",
+      "high",
+    ],
+  });
+  await provider.auth.apiKey!.resolve({
+    ctx: authCtx({ VIBE_ACP_BIN: process.execPath }),
+    signal: new AbortController().signal,
+  });
+
+  const model = modelFromDiscovery({
+    id: "fake-one",
+    name: "Fake (no minimal)",
+    thinkingLevels: ["low", "medium", "high"],
+  });
+  await collectEvents(
+    provider.streamSimple!(model, transcript([systemMessage("Stay brief."), userMessage("Q")]), {
+      reasoning: "minimal",
+    }),
+  );
+
+  await pool.reset();
+  const configs: Array<{ configId: string; value: string }> =
+    JSON.parse(readFileSync(reportPath, "utf8")).configOptions;
+  assert.deepEqual(
+    configs.find((option) => option.configId === "thinking"),
+    { configId: "thinking", value: "low" },
+    "minimal must snap to the cheapest level the model has, not leave the persisted high",
+  );
+}));
+
+test("silence is measured from the prompt, not from when the agent was opened", withTempDir(async (dir) => {
+  const pool = new VibeSessionPool();
+  const spec = {
+    cwd: dir,
+    model: "fake-one",
+    permission: "deny" as const,
+    command: process.execPath,
+    // This agent never speaks: it sends no prompt echo, no permission request,
+    // and no answer, so nothing but the clock can make it look alive.
+    args: [FAKE_AGENT, "--behavior", "hang", "--report", join(dir, "report.json")],
+    idleReportMs: 200,
+  };
+  const abort = new AbortController();
+
+  try {
+    await pool.prewarm({ ...spec, messages: [] });
+    // The agent sat idle after being opened. That gap is not silence *during* a
+    // turn, and reporting it as the turn's silence is what made the status line
+    // claim `silent 3m` moments into a fresh turn.
+    await delay(400);
+
+    const reports: number[] = [];
+    const turn = pool.runTurn({
+      ...spec,
+      messages: [systemMessage("Stay brief."), userMessage("Do it")],
+      abortGraceMs: 50,
+      signal: abort.signal,
+      onIdle: (silentMs) => {
+        reports.push(silentMs);
+        abort.abort();
+      },
+    });
+    await turn;
+
+    assert.ok(reports.length >= 1, "the watchdog reported the silence");
+    assert.ok(
+      reports[0]! < 400,
+      `the report counted time before the prompt (${reports[0]}ms), not this turn's silence`,
+    );
+  } finally {
+    await pool.reset();
+  }
+}));

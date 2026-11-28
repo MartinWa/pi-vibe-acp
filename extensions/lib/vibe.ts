@@ -21,7 +21,10 @@ const DEFAULT_TIMEOUT_MS = 900_000;
 const MIN_TIMEOUT_MS = 1;
 const MAX_TIMEOUT_MS = 3_600_000;
 const TEXT_LIMIT = 60_000;
+const THINKING_LIMIT = 12_000;
 const PROGRESS_INTERVAL_MS = 120;
+/** How often a silent turn still reports that it is alive. */
+const HEARTBEAT_MS = 1_000;
 
 // Which grants last for this session only. Vibe sends `allow_always` (one
 // requirement pattern), `allow_session_exact`, and
@@ -35,10 +38,24 @@ const SESSION_GRANT_IDS = [
   "allow_always",
 ] as const;
 
+/** What the agent is doing right now, for anything that wants to show it. */
+export type VibeStage = "starting" | "thinking" | "replying" | "tools" | "done";
+
 export interface VibeProgress {
   text: string;
   toolCalls: string[];
   usage?: AcpUsage;
+  /**
+   * The model's reasoning so far (bounded). Vibe streams it as
+   * `agent_thought_chunk`; dropping it leaves the caller with nothing to show
+   * while the model thinks, which reads as a hang.
+   */
+  thinking?: string;
+  /** Number of reasoning chunks received (survives `thinking` truncation). */
+  thoughts?: number;
+  stage?: VibeStage;
+  /** Milliseconds since the agent last sent any update. */
+  silentMs?: number;
 }
 
 export interface VibeRunResult extends VibeProgress {
@@ -105,11 +122,14 @@ export async function runVibeTask(options: VibeRunOptions): Promise<VibeRunResul
 
   let text = "";
   let textTruncated = false;
+  let thinking = "";
   let thoughts = 0;
+  let stage: VibeStage = "starting";
   let usage: AcpUsage | undefined;
   const toolCalls: string[] = [];
   const toolTitles = new Map<string, string>();
   let lastProgressAt = 0;
+  let lastUpdateAt = Date.now();
 
   let client: AcpClient | undefined;
   const hooks = {
@@ -120,6 +140,8 @@ export async function runVibeTask(options: VibeRunOptions): Promise<VibeRunResul
       if (kind === "agent_message_chunk") {
         const chunk = sanitize(update.content?.text ?? "");
         if (!chunk) return;
+        stage = "replying";
+        lastUpdateAt = Date.now();
         if (text.length < TEXT_LIMIT) {
           text += chunk;
           if (text.length > TEXT_LIMIT) {
@@ -133,12 +155,27 @@ export async function runVibeTask(options: VibeRunOptions): Promise<VibeRunResul
         return;
       }
       if (kind === "agent_thought_chunk") {
+        const chunk = sanitize(update.content?.text ?? "");
+        if (!chunk) return;
+        stage = "thinking";
+        lastUpdateAt = Date.now();
         thoughts += 1;
+        if (thinking.length < THINKING_LIMIT) {
+          thinking += chunk;
+          if (thinking.length > THINKING_LIMIT) {
+            thinking = thinking.slice(thinking.length - THINKING_LIMIT);
+          }
+        }
+        // Reasoning is the only thing arriving for seconds at a time early in a
+        // turn, so it has to count as progress on its own.
+        emit();
         return;
       }
       if (kind === "tool_call" || kind === "tool_call_update") {
         const title = sanitize(update.title ?? "").trim();
         if (title && update.toolCallId) toolTitles.set(update.toolCallId, title);
+        stage = "tools";
+        lastUpdateAt = Date.now();
         if (title && !toolCalls.includes(title)) {
           toolCalls.push(title);
           emit();
@@ -162,13 +199,29 @@ export async function runVibeTask(options: VibeRunOptions): Promise<VibeRunResul
     },
   };
 
-  function emit(): void {
+  function emit(force = false): void {
     if (!options.onProgress) return;
     const now = Date.now();
-    if (now - lastProgressAt < PROGRESS_INTERVAL_MS) return;
+    if (!force && now - lastProgressAt < PROGRESS_INTERVAL_MS) return;
     lastProgressAt = now;
-    options.onProgress({ text, toolCalls: [...toolCalls], usage });
+    options.onProgress({
+      text,
+      toolCalls: [...toolCalls],
+      usage,
+      thinking,
+      thoughts,
+      stage,
+      silentMs: now - lastUpdateAt,
+    });
   }
+
+  // Announce the turn before the agent handshake, which costs seconds on a cold
+  // start, and keep reporting while the agent is quiet: silence is the failure
+  // the caller actually feels, and it is indistinguishable from a hang.
+  emit(true);
+  // The announce is not content: the first real update must not be throttled
+  // away behind it, or a fast turn reports "starting" and then nothing.
+  lastProgressAt = 0;
 
   let sessionId: string | undefined;
   let agent: VibeRunResult["agent"];
@@ -211,6 +264,10 @@ export async function runVibeTask(options: VibeRunOptions): Promise<VibeRunResul
 
     let stopReason = "end_turn";
     let cancelled = false;
+    const heartbeat = options.onProgress
+      ? setInterval(() => emit(true), HEARTBEAT_MS)
+      : undefined;
+    heartbeat?.unref();
     try {
       const result = await client.prompt(sessionId, options.prompt, {
         signal: options.signal,
@@ -224,19 +281,24 @@ export async function runVibeTask(options: VibeRunOptions): Promise<VibeRunResul
       if (!(error instanceof AcpAbortError)) throw error;
       stopReason = "cancelled";
       cancelled = true;
+    } finally {
+      if (heartbeat) clearInterval(heartbeat);
     }
 
     return {
       text: text.trim(),
       toolCalls,
       usage,
+      thinking,
+      thoughts,
+      stage: "done",
+      silentMs: Date.now() - lastUpdateAt,
       sessionId,
       stopReason,
       cancelled,
       agent,
       applied,
       adjusted: adjusted.length ? adjusted : undefined,
-      thoughts,
       durationMs: Date.now() - startedAt,
       truncated: textTruncated,
     };
@@ -248,20 +310,26 @@ export async function runVibeTask(options: VibeRunOptions): Promise<VibeRunResul
         text: text.trim(),
         toolCalls,
         usage,
+        thinking,
+        thoughts,
+        stage: "done",
+        silentMs: Date.now() - lastUpdateAt,
         sessionId,
         stopReason: "cancelled",
         cancelled: true,
         agent,
         applied,
         adjusted: adjusted.length ? adjusted : undefined,
-        thoughts,
         durationMs: Date.now() - startedAt,
         truncated: textTruncated,
       };
     }
     // Startup failures (missing binary, no session, a refused option) deserve
     // the same translated message as a failed turn.
-    throw explainTurnError(error, authMethodCount);
+    throw explainTurnError(error, authMethodCount, {
+      stage,
+      silentMs: Date.now() - lastUpdateAt,
+    });
   } finally {
     if (sessionId && closeSupported) {
       await client?.closeSession(sessionId).catch(() => undefined);
@@ -504,12 +572,27 @@ export class VibeAcpError extends Error {
   }
 }
 
-export function explainTurnError(error: unknown, authMethodCount: number): Error {
+export function explainTurnError(
+  error: unknown,
+  authMethodCount: number,
+  /** What the agent was doing, and for how long it had said nothing. */
+  context: { stage?: string; silentMs?: number } = {},
+): Error {
   if (error instanceof VibeAcpError) return error;
   if (error instanceof AcpTimeoutError) {
+    // A deadline that fires after total silence is not a long task: nothing came
+    // back at all. Saying which one it was is the difference between waiting for
+    // a slow model and killing a stuck process.
+    const silent = context.silentMs;
+    const quiet =
+      silent !== undefined && silent > 0
+        ? ` (no update from the agent for ${formatSilence(silent)}` +
+          (context.stage ? ` after ${context.stage}` : "") +
+          ")"
+        : "";
     return new VibeAcpError(
-      `${error.message}. The turn keeps running inside Vibe unless the process was killed; ` +
-        "raise timeoutSeconds for long tasks.",
+      `${error.message}${quiet}. Nothing is coming from vibe-acp: stop the turn and retry. ` +
+        "If this really is a long task, raise timeoutSeconds.",
     );
   }
   const message = error instanceof Error ? error.message : String(error);
@@ -528,8 +611,7 @@ export function explainTurnError(error: unknown, authMethodCount: number): Error
   return new VibeAcpError(message);
 }
 
-/** Floor lives in the tool schema (5s); this only guards against nonsense. */
-function clampTimeout(timeoutMs: number | undefined): number {
+/** Floor lives in the tool schema (5s); this only guards against nonsense. */function clampTimeout(timeoutMs: number | undefined): number {
   if (timeoutMs === undefined || !Number.isFinite(timeoutMs)) return DEFAULT_TIMEOUT_MS;
   return Math.min(MAX_TIMEOUT_MS, Math.max(MIN_TIMEOUT_MS, Math.round(timeoutMs)));
 }
@@ -547,4 +629,13 @@ export function stripAnsi(text: string): string {
 
 function sanitize(text: string): string {
   return stripAnsi(text);
+}
+
+/** `12s`, `3m20s` — for saying how long an agent has been quiet. */
+function formatSilence(ms: number): string {
+  const totalSeconds = Math.max(1, Math.round(ms / 1_000));
+  if (totalSeconds < 60) return `${totalSeconds}s`;
+  const minutes = Math.floor(totalSeconds / 60);
+  const seconds = totalSeconds % 60;
+  return seconds ? `${minutes}m${seconds}s` : `${minutes}m`;
 }

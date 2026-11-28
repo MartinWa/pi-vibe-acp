@@ -60,6 +60,12 @@ automatically available in `/model`.
   the live `vibe-acp` session and send only the incremental delta, computing
   per-turn token deltas from Vibe's session-cumulative usage counters. A branch
   switch, compaction, or `/vibe reset` starts a fresh session cleanly.
+- **Thinking levels follow the model, not your config file**: the level Pi shows
+  is the level that runs. A level the model does not offer is clamped to the
+  nearest one it does (Pi's own rule: upward first, then downward) instead of
+  sending nothing and silently using whatever `~/.vibe/config.toml` persisted —
+  which is how "minimal" used to run at the model's stored `medium`. Leaving Pi
+  at `off` still omits the option, so a preference set in the Vibe CLI survives.
 - **Permissions like Pi's own tools**: a provider turn does not open a dialog
   per action. Requests default to `approve`, the same posture Pi takes for its
   own tool calls; `ask` restores a dialog per action pattern, and `deny` refuses
@@ -74,7 +80,10 @@ automatically available in `/model`.
 
 What you see in Pi is Vibe's text. Its tool calls are not Pi tool calls, so they
 appear as a status-bar line while a turn runs rather than as `bash`/`read`/`edit`
-blocks. If you want Pi to own the tool loop — every action rendered and approved
+blocks. The status bar names the stage (`vibe · starting`, `thinking`,
+`replying`, or the tool Vibe is running) and reports silence when nothing has
+arrived for a while (`vibe · silent 40s`) instead of leaving the screen still.
+If you want Pi to own the tool loop — every action rendered and approved
 by Pi — use `pi-claude-code`-style providers; ACP agents bring their own.
 
 Commands:
@@ -107,6 +116,13 @@ Pi's conversation.
 | `model` | Vibe's config | Vibe model alias, e.g. `mistral-large-4-0`. |
 | `thinking` | Vibe's config | `off`, `low`, `medium`, `high`, `xhigh`, `max`. |
 | `timeoutSeconds` | `900` | Turn budget, 5–3600. |
+
+The pending call reports what Vibe is doing — `starting vibe-acp`, `thinking`,
+`running tools`, `replying`, and `silent 12s` when the agent has gone quiet. The
+model's reasoning streams into that line and is kept in `details.thinking`, so
+open the call (expanded) to read it while Vibe works and after it finishes.
+Vibe sends reasoning as `agent_thought_chunk`; there is no separate flag to
+enable it.
 
 `/vibe` prints the agent's identity, protocol version, advertised auth methods,
 and session options (no prompt, no token spend).
@@ -214,8 +230,14 @@ Vibe kept a different model or mode, the tool result says so.
 
 - Replies are capped at 60k characters for the model-facing content; the tail
   is dropped and `details.truncated` is set.
-- A turn that exceeds `timeoutSeconds` fails with a message saying Vibe may
-  still be working; Pi kills the process when the tool call ends.
+- A turn that exceeds `timeoutSeconds` fails with a message naming the silence
+  ("no update from the agent for 12m") rather than implying the model was slow;
+  Pi kills the process when the tool call ends.
+- A cold start costs seconds before the first token: `vibe-acp` boots, creates a
+  session, and applies model/thinking options. Measured on Vibe 3.1.5 that was
+  ~6.5s for a tool call and ~3s for the provider's first turn in a workspace.
+  Progress is reported throughout, and later provider turns reuse the warm
+  session and skip it.
 - Cancellation sends `session/cancel`, waits up to 5s for the agent to stop
   cleanly, then tears the process down. Cancelling during startup (before the
   turn begins) is honoured too, and reports a cancelled run rather than a
@@ -250,6 +272,24 @@ the cumulative total. `PI_VIBE_LIVE_MODEL` picks the model (default:
 `PI_VIBE_ACP_CLIENT_NAME` overrides the ACP client identity (default `pi`),
 which is the knob the metering experiment in [docs/metering.md](docs/metering.md)
 uses to test whether client identity affects billing.
+
+`PI_VIBE_ACP_DEBUG=<path>` appends one JSON line per decision: handshake timings,
+whether a turn adopted, reused, or rebuilt a session, silence, and turn
+boundaries. Off unless set. This is what to attach to a bug report about a turn
+that felt stalled — the status bar is overwritten by the next update and the
+agent's frames are gone once consumed.
+
+`PI_VIBE_ACP_NO_PREWARM=1` disables the warm-agent handshake described next.
+
+### Warm start
+
+Selecting a `vibe/*` model (or starting a session on one) opens the agent in the
+background: spawn, `initialize`, `session/new`, and the first config write cost
+2.5-2.8 s measured on Vibe 3.1.5 and produce no output. Doing that during the
+idle time before your first prompt moves it off the turn. When a prompt arrives
+immediately — `pi -p`, a script — total time is unchanged, because the same work
+just happens concurrently and the turn waits for it. Switching to another
+provider closes the warm agent, which costs 160-280 MB while open.
 
 The offline suite drives a scripted ACP agent that can misbehave on purpose
 (unparsable frames, a dying process, a hung prompt, an unadvertised client
