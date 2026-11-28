@@ -783,7 +783,10 @@ test("silence is measured from the prompt, not from when the agent was opened", 
     // This agent never speaks: it sends no prompt echo, no permission request,
     // and no answer, so nothing but the clock can make it look alive.
     args: [FAKE_AGENT, "--behavior", "hang", "--report", join(dir, "report.json")],
-    idleReportMs: 200,
+    // A quarter-second watchdog. The pre-prompt gap below must be much larger
+    // than this, so "measured from the prompt" and "measured from when the agent
+    // was opened" cannot produce the same number under CI timing jitter.
+    idleReportMs: 250,
   };
   const abort = new AbortController();
 
@@ -792,7 +795,8 @@ test("silence is measured from the prompt, not from when the agent was opened", 
     // The agent sat idle after being opened. That gap is not silence *during* a
     // turn, and reporting it as the turn's silence is what made the status line
     // claim `silent 3m` moments into a fresh turn.
-    await delay(400);
+    const idleGapMs = 1_500;
+    await delay(idleGapMs);
 
     const reports: number[] = [];
     const turn = pool.runTurn({
@@ -808,9 +812,12 @@ test("silence is measured from the prompt, not from when the agent was opened", 
     await turn;
 
     assert.ok(reports.length >= 1, "the watchdog reported the silence");
+    // Correct reports are a watchdog interval or two (~250-750ms). Counting the
+    // pause instead puts the first one at the whole gap, so the bound is the gap
+    // itself rather than a number the correct path can hit.
     assert.ok(
-      reports[0]! < 400,
-      `the report counted time before the prompt (${reports[0]}ms), not this turn's silence`,
+      reports[0]! < idleGapMs,
+      `the report counted time before the prompt (${reports[0]}ms >= ${idleGapMs}ms gap), not this turn's silence`,
     );
   } finally {
     await pool.reset();
