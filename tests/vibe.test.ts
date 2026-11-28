@@ -18,6 +18,12 @@ function spawnSpec(agent: FakeAgent) {
   return { command: agent.command, args: agent.args };
 }
 
+async function cleanupAgent(agent: FakeAgent): Promise<void> {
+  // Windows cannot remove the working directory while the child is alive.
+  await flushVibeTeardowns();
+  agent.cleanup();
+}
+
 /**
  * The fake agent writes its report when it exits, and a finished run no longer
  * waits for that. Flush the deferred shutdown before reading it.
@@ -73,7 +79,7 @@ test("runs a turn, applies requested options, and reports Vibe's tokens", async 
   assert.equal(report.permissionOutcomes[0], "selected:allow_once");
   assert.equal(report.closeSession, true);
 
-  agent.cleanup();
+  await cleanupAgent(agent);
 });
 
 test("denies permission requests by default without failing the turn", async () => {
@@ -86,7 +92,7 @@ test("denies permission requests by default without failing the turn", async () 
 
   assert.equal(result.text, "Hello world");
   assert.equal((await reportOf(agent)).permissionOutcomes[0], "cancelled");
-  agent.cleanup();
+  await cleanupAgent(agent);
 });
 
 test("asks the host when permission is 'ask' and honours the answer", async () => {
@@ -118,8 +124,8 @@ test("asks the host when permission is 'ask' and honours the answer", async () =
   });
   assert.equal((await reportOf(secondAgent)).permissionOutcomes[0], "selected:allow_once");
 
-  agent.cleanup();
-  secondAgent.cleanup();
+  await cleanupAgent(agent);
+  await cleanupAgent(secondAgent);
 });
 
 test("a missing cwd is reported as a missing cwd, not a missing binary", async () => {
@@ -156,7 +162,7 @@ test("a startup failure is translated instead of leaking the raw error", async (
       return true;
     },
   );
-  agent.cleanup();
+  await cleanupAgent(agent);
 });
 
 test("grants the session scope the dialog promises, so the same action stops asking", async () => {
@@ -179,7 +185,7 @@ test("grants the session scope the dialog promises, so the same action stops ask
   assert.equal((await reportOf(agent)).permissionOutcomes[0], "selected:allow_always");
   assert.match(prompts[0] ?? "", /Approve for the rest of this session\?/);
   assert.doesNotMatch(prompts[0] ?? "", /Approve once\?/);
-  agent.cleanup();
+  await cleanupAgent(agent);
 });
 
 test("shows the pattern a path grant covers and prefers the session-scoped one", async () => {
@@ -202,7 +208,7 @@ test("shows the pattern a path grant covers and prefers the session-scoped one",
   // dialog cannot say what "approve" would cover beyond "bash: ls -la".
   assert.match(prompts[0] ?? "", /outside workdir \(\/etc\/hostname\)/);
   assert.match(prompts[0] ?? "", /Allow this file only for this session/);
-  agent.cleanup();
+  await cleanupAgent(agent);
 });
 
 test("names a session-wide grant when that is all the agent offers", async () => {
@@ -223,7 +229,7 @@ test("names a session-wide grant when that is all the agent offers", async () =>
   assert.equal((await reportOf(agent)).permissionOutcomes[0], "selected:allow_always");
   assert.match(prompts[0] ?? "", /Approve for the rest of this session\?/);
   assert.doesNotMatch(prompts[0] ?? "", /Approve once\?/);
-  agent.cleanup();
+  await cleanupAgent(agent);
 });
 
 test("does not ask for approval of an unidentified tool call", async (t) => {
@@ -278,7 +284,7 @@ test("uses session/set_mode for agents that expose modes but no mode option", as
   const report = await reportOf(agent);
   assert.deepEqual(report.modes, ["auto-approve"]);
   assert.deepEqual(report.configOptions, []);
-  agent.cleanup();
+  await cleanupAgent(agent);
 });
 
 test("names the available modes when a modes-only agent has no such mode", async () => {
@@ -293,7 +299,7 @@ test("names the available modes when a modes-only agent has no such mode", async
     },
   );
   assert.deepEqual((await reportOf(agent)).modes, []);
-  agent.cleanup();
+  await cleanupAgent(agent);
 });
 
 test("stalled initialization has its own deadline and diagnostic", async (t) => {
@@ -313,8 +319,7 @@ test("stalled initialization has its own deadline and diagnostic", async (t) => 
     await check;
   } finally {
     t.mock.timers.reset();
-    await flushVibeTeardowns();
-    agent.cleanup();
+    await cleanupAgent(agent);
   }
 });
 
@@ -338,7 +343,7 @@ test("cancelling during startup reports a cancelled run, not a timeout", async (
   // No cancel notification exists for initialize, so the default 5s grace window
   // must not apply: the abort lands at once and only teardown remains.
   assert.ok(Date.now() - startedAt < 2_000, "startup abort waited out a grace window");
-  agent.cleanup();
+  await cleanupAgent(agent);
 });
 
 test("an already-aborted signal reports a cancelled run without starting Vibe", async () => {
@@ -375,7 +380,7 @@ test("keeps usage reports that carry counts without a total", async () => {
     totalTokens: 1_000,
     cachedReadTokens: 0,
   });
-  agent.cleanup();
+  await cleanupAgent(agent);
 });
 
 test("reports the option value the agent accepted, not the one requested", async () => {
@@ -392,7 +397,7 @@ test("reports the option value the agent accepted, not the one requested", async
     { option: "model", requested: "fake-two", applied: "fake-one" },
   ]);
   assert.match(modelFacingText(result), /vibe kept model "fake-one" \(requested "fake-two"\)/);
-  agent.cleanup();
+  await cleanupAgent(agent);
 });
 
 test("does not close a session the agent never advertised closing", async () => {
@@ -407,7 +412,7 @@ test("does not close a session the agent never advertised closing", async () => 
   const report = await reportOf(agent);
   assert.equal(report.closeSession, false);
   assert.deepEqual(report.methods.filter((m) => m === "session/close"), []);
-  agent.cleanup();
+  await cleanupAgent(agent);
 });
 
 test("refuses a model or mode Vibe does not offer, naming the alternatives", async () => {
@@ -426,7 +431,7 @@ test("refuses a model or mode Vibe does not offer, naming the alternatives", asy
       return true;
     },
   );
-  agent.cleanup();
+  await cleanupAgent(agent);
 });
 
 test("aborting cancels the turn cleanly and reports it", async () => {
@@ -437,16 +442,19 @@ test("aborting cancels the turn cleanly and reports it", async () => {
     prompt: "long task",
     ...spawnSpec(agent),
     signal: controller.signal,
+    timeoutMs: 5_000,
+    onProgress: ({ text }) => {
+      if (text) controller.abort();
+    },
   });
 
-  setTimeout(() => controller.abort(), 150);
   const result = await run;
 
   assert.equal(result.cancelled, true);
   assert.equal(result.stopReason, "cancelled");
   assert.equal(result.usage?.totalTokens, 13);
   assert.equal((await reportOf(agent)).cancelReceived, true);
-  agent.cleanup();
+  await cleanupAgent(agent);
 });
 
 test("a turn timeout names the silence instead of blaming a long task", async () => {
@@ -467,7 +475,7 @@ test("a turn timeout names the silence instead of blaming a long task", async ()
       return true;
     },
   );
-  agent.cleanup();
+  await cleanupAgent(agent);
 });
 
 test("a missing binary says how to install Vibe", async () => {
@@ -501,7 +509,7 @@ test("doctor reports identity, auth methods, and session options without prompti
   assert.deepEqual(doctor.authMethods, ["browser-auth"]);
   assert.equal(doctor.configOptions.find((option) => option.id === "model")?.currentValue, "fake-one");
   assert.deepEqual((await reportOf(agent)).methods.filter((m) => m === "session/prompt"), []);
-  agent.cleanup();
+  await cleanupAgent(agent);
 });
 
 test("doctor explains a missing binary the same way a run does", async () => {
@@ -539,7 +547,7 @@ test("streams the model's reasoning instead of counting it silently", async () =
   assert.match(result.thinking ?? "", /thinking turn 1/);
   assert.equal(result.stage, "done");
 
-  agent.cleanup();
+  await cleanupAgent(agent);
 });
 
 test("keeps reporting progress while the agent is silent", async () => {
@@ -573,7 +581,7 @@ test("keeps reporting progress while the agent is silent", async () => {
   assert.ok(silent.length >= 1, "a heartbeat reported the silence");
   assert.ok(snapshots.length >= 2, "progress kept flowing during the silence");
 
-  agent.cleanup();
+  await cleanupAgent(agent);
 });
 
 test("returns the answer before session close is acknowledged", async () => {
@@ -609,8 +617,7 @@ test("returns the answer before session close is acknowledged", async () => {
     clearTimeout(timer);
     writeFileSync(gate, "");
     await run.catch(() => undefined);
-    await flushVibeTeardowns();
-    agent.cleanup();
+    await cleanupAgent(agent);
   }
 });
 
@@ -643,5 +650,5 @@ test("returns the answer without waiting for the agent to die", async () => {
   assert.equal(agent.report().closeSession, true);
   assert.ok(elapsed >= 0);
 
-  agent.cleanup();
+  await cleanupAgent(agent);
 });

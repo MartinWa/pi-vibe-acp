@@ -43,11 +43,11 @@ test("survives unusable stdout lines and still answers", async () => {
 
 test("times out with the method name instead of hanging", async () => {
   const agent = fakeAgent("hang");
-  const client = connect(agent, { requestTimeoutMs: 300 });
+  const client = connect(agent);
   try {
     const session = await client.newSession(agent.dir);
     await assert.rejects(
-      client.prompt(session.sessionId, "never answered"),
+      client.prompt(session.sessionId, "never answered", { timeoutMs: 300 }),
       (error: unknown) => {
         assert.ok(error instanceof AcpTimeoutError);
         assert.match(error.message, /session\/prompt did not answer within/);
