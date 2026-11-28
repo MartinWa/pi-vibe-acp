@@ -173,9 +173,7 @@ export class VibeSessionPool {
   /** Per-workspace turn chain: one ACP session cannot serve two prompts at once. */
   private readonly queues = new Map<string, Promise<unknown>>();
   /** Agents being opened ahead of a turn, so a request for the same cwd waits. */
-  private readonly prewarming = new Map<string, Promise<void>>();
-  /** Bumped by `reset()` so a prewarm that was in flight cannot resurrect a session. */
-  private epoch = 0;
+  private readonly prewarming = new Map<string, { abort: AbortController; task: Promise<void> }>();
 
   getStatus(cwd: string): WarmSessionInfo | undefined {
     const session = this.sessions.get(cwd);
@@ -189,17 +187,18 @@ export class VibeSessionPool {
   }
 
   async reset(cwd?: string): Promise<void> {
-    if (cwd !== undefined) {
-      this.epoch += 1;
-      const session = this.sessions.get(cwd);
-      this.sessions.delete(cwd);
-      if (session) await disposeSession(session);
-      return;
-    }
-    this.epoch += 1;
-    const all = [...this.sessions.values()];
-    this.sessions.clear();
-    await Promise.all(all.map((session) => disposeSession(session)));
+    const warming = cwd === undefined ? [...this.prewarming.values()] : [this.prewarming.get(cwd)];
+    const sessions = cwd === undefined ? [...this.sessions.values()] : [this.sessions.get(cwd)];
+    if (cwd === undefined) this.sessions.clear();
+    else this.sessions.delete(cwd);
+
+    // Abort the handshake instead of leaving a child alive until its deadline.
+    // Keep it tracked until teardown so a later turn cannot race its cleanup.
+    for (const entry of warming) entry?.abort.abort();
+    await Promise.all([
+      ...warming.map((entry) => entry?.task),
+      ...sessions.map((session) => session && disposeSession(session)),
+    ]);
   }
 
   /**
@@ -226,30 +225,32 @@ export class VibeSessionPool {
       return Promise.resolve();
     }
     const inflight = this.prewarming.get(cwd);
-    if (inflight) return inflight;
+    if (inflight) return inflight.task;
 
+    const abort = new AbortController();
+    const signal = options.signal ? AbortSignal.any([options.signal, abort.signal]) : abort.signal;
+    if (signal.aborted) return Promise.resolve();
     debugLog("prewarm.start", { cwd, model: options.model, thinking: options.thinking });
-    const epoch = this.epoch;
-    const task = this.prewarmNow(options, epoch)
+    const task = this.prewarmNow(options, signal)
       .catch(() => undefined)
       .finally(() => {
-        if (this.prewarming.get(cwd) === task) this.prewarming.delete(cwd);
+        if (this.prewarming.get(cwd)?.task === task) this.prewarming.delete(cwd);
       });
-    this.prewarming.set(cwd, task);
+    this.prewarming.set(cwd, { abort, task });
     return task;
   }
 
-  private async prewarmNow(options: VibeProviderTurnOptions, epoch: number): Promise<void> {
+  private async prewarmNow(options: VibeProviderTurnOptions, signal: AbortSignal): Promise<void> {
     assertDirectory(options.cwd);
     const startedAt = Date.now();
-    const session = await this.createSession(options, describeBridge(options.capabilities));
+    const session = await this.createSession({ ...options, signal }, describeBridge(options.capabilities));
     debugLog("prewarm.ready", { cwd: options.cwd, ms: Date.now() - startedAt });
     // A reset, or a turn that opened its own agent while this one was starting,
     // means this session is surplus. Dispose it rather than leak a process.
-    if (epoch !== this.epoch || this.sessions.has(options.cwd)) {
+    if (signal.aborted || this.sessions.has(options.cwd)) {
       debugLog("prewarm.discarded", {
         cwd: options.cwd,
-        staleEpoch: epoch !== this.epoch,
+        cancelled: signal.aborted,
         sessionTaken: this.sessions.has(options.cwd),
       });
       await disposeSession(session);
@@ -259,24 +260,33 @@ export class VibeSessionPool {
   }
 
   async runTurn(options: VibeProviderTurnOptions): Promise<VibeProviderTurnResult> {
-    // Concurrent turns on one workspace (parallel subagents in the same cwd)
-    // would otherwise prompt a single ACP session at once, where each turn's
-    // update callback clobbers the other's and the agent refuses the second
-    // prompt. Serialize them instead of interleaving.
-    const previous = this.queues.get(options.cwd) ?? Promise.resolve();
+    const { cwd, signal } = options;
+    if (signal?.aborted) throw new AcpAbortError("prompt");
+
+    let stopListening: (() => void) | undefined;
+    const cancelledWhileQueued = signal && new Promise<never>((_, reject) => {
+      const onAbort = () => reject(new AcpAbortError("prompt"));
+      signal.addEventListener("abort", onAbort, { once: true });
+      stopListening = () => signal.removeEventListener("abort", onAbort);
+    });
+
+    // Only one turn can own the ACP session. Keep the internal chain intact
+    // even if a queued caller cancels and stops waiting for its slot.
+    const previous = this.queues.get(cwd) ?? Promise.resolve();
     const turn = previous
-      .catch(() => undefined)
       // Adopt an agent that was opened ahead of this turn instead of paying the
       // handshake a second time.
-      .then(() => this.prewarming.get(options.cwd))
-      .then(() => this.runTurnNow(options));
+      .then(() => this.prewarming.get(cwd)?.task)
+      .then(() => {
+        stopListening?.();
+        return this.runTurnNow(options);
+      });
     const settled = turn.catch(() => undefined);
-    this.queues.set(options.cwd, settled);
-    try {
-      return await turn;
-    } finally {
-      if (this.queues.get(options.cwd) === settled) this.queues.delete(options.cwd);
-    }
+    this.queues.set(cwd, settled);
+    void settled.then(() => {
+      if (this.queues.get(cwd) === settled) this.queues.delete(cwd);
+    });
+    return cancelledWhileQueued ? Promise.race([turn, cancelledWhileQueued]) : turn;
   }
 
   private async runTurnNow(options: VibeProviderTurnOptions): Promise<VibeProviderTurnResult> {

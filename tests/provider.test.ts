@@ -25,7 +25,7 @@ import {
   subtractUsage,
   VibeSessionPool,
 } from "../extensions/lib/provider-session.js";
-import { delay, FAKE_AGENT } from "./helpers.js";
+import { delay, FAKE_AGENT, waitFor } from "./helpers.js";
 
 function withTempDir(fn: (dir: string) => Promise<void> | void) {
   return async () => {
@@ -655,6 +655,42 @@ test("prewarm and turn racing still use one agent", withTempDir(async (dir) => {
   }
 }));
 
+test("a turn can be cancelled while waiting for prewarm", withTempDir(async (dir) => {
+  const pool = new VibeSessionPool();
+  const prewarmAbort = new AbortController();
+  const turnAbort = new AbortController();
+  const spec = {
+    cwd: dir,
+    messages: [userMessage("Do it")],
+    model: "fake-one",
+    permission: "deny" as const,
+    command: process.execPath,
+    args: [FAKE_AGENT, "--behavior", "hang-init", "--report", join(dir, "report.json")],
+    timeoutMs: 1_000,
+  };
+  const warming = pool.prewarm({ ...spec, signal: prewarmAbort.signal });
+  const turn = pool.runTurn({ ...spec, signal: turnAbort.signal });
+  const cancelled = assert.rejects(turn, /prompt cancelled/);
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    // Let the turn reach the wait before aborting it, but leave prewarm blocked.
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    turnAbort.abort();
+    await Promise.race([
+      cancelled,
+      new Promise<never>((_, reject) => {
+        timer = setTimeout(() => reject(new Error("cancel waited for prewarm")), 500);
+      }),
+    ]);
+  } finally {
+    clearTimeout(timer);
+    prewarmAbort.abort();
+    await warming;
+    await cancelled;
+    await pool.reset();
+  }
+}));
+
 test("a failed prewarm is silent and leaves no session behind", withTempDir(async (dir) => {
   const pool = new VibeSessionPool();
   try {
@@ -686,6 +722,37 @@ test("reset during a prewarm does not resurrect the session", withTempDir(async 
     await warming;
     assert.equal(pool.getStatus(dir), undefined, "a session outlived the reset that cancelled it");
   } finally {
+    await pool.reset();
+  }
+}));
+
+test("reset reaps a prewarm that never completes its handshake", withTempDir(async (dir) => {
+  const pool = new VibeSessionPool();
+  const abort = new AbortController();
+  const fallback = AbortSignal.timeout(3_000);
+  const reportPath = join(dir, "report.json");
+  const spawnLog = join(dir, "spawns.log");
+  const warming = pool.prewarm({
+    cwd: dir,
+    messages: [],
+    model: "fake-one",
+    permission: "deny",
+    command: process.execPath,
+    args: [FAKE_AGENT, "--behavior", "hang-init", "--report", reportPath, "--spawn-log", spawnLog],
+    signal: AbortSignal.any([abort.signal, fallback]),
+  });
+  try {
+    await waitFor(() => spawnCount(spawnLog) > 0, "prewarm child to start");
+    await pool.reset(dir);
+    assert.equal(fallback.aborted, false, "reset did not cancel the handshake itself");
+    // The fake writes its report at process exit, not at receipt of the abort.
+    const report = JSON.parse(readFileSync(reportPath, "utf8"));
+    assert.equal(report.behavior, "hang-init");
+    await warming;
+    assert.equal(pool.getStatus(dir), undefined);
+  } finally {
+    abort.abort();
+    await warming;
     await pool.reset();
   }
 }));

@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { existsSync } from "node:fs";
+import { existsSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { delay, waitFor } from "./helpers.js";
 import { test } from "node:test";
@@ -296,6 +296,28 @@ test("names the available modes when a modes-only agent has no such mode", async
   agent.cleanup();
 });
 
+test("stalled initialization has its own deadline and diagnostic", async (t) => {
+  const agent = fakeAgent("hang-init");
+  try {
+    t.mock.timers.enable({ apis: ["setTimeout"] });
+    const run = runVibeTask({ cwd: agent.dir, prompt: "anything", ...spawnSpec(agent) });
+    const check = assert.rejects(run, (error: Error) => {
+      assert.match(error.message, /initialize did not answer within 30s/);
+      assert.match(error.message, /before the prompt was sent/);
+      assert.doesNotMatch(error.message, /timeoutSeconds/);
+      return true;
+    });
+    // Also advance past the old 120s deadline so an unfixed client fails fast.
+    t.mock.timers.tick(120_000);
+    t.mock.timers.reset();
+    await check;
+  } finally {
+    t.mock.timers.reset();
+    await flushVibeTeardowns();
+    agent.cleanup();
+  }
+});
+
 test("cancelling during startup reports a cancelled run, not a timeout", async () => {
   const agent = fakeAgent("hang-init");
   const controller = new AbortController();
@@ -552,6 +574,44 @@ test("keeps reporting progress while the agent is silent", async () => {
   assert.ok(snapshots.length >= 2, "progress kept flowing during the silence");
 
   agent.cleanup();
+});
+
+test("returns the answer before session close is acknowledged", async () => {
+  const agent = fakeAgent("normal");
+  const gate = join(agent.dir, "close-gate");
+  const run = runVibeTask({
+    cwd: agent.dir,
+    prompt: "list the directory",
+    command: agent.command,
+    args: [...agent.args, "--close-gate", gate],
+    permission: "approve",
+    timeoutMs: 2_000,
+    signal: AbortSignal.timeout(4_000),
+  });
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    const result = await Promise.race([
+      run,
+      new Promise<never>((_, reject) => {
+        timer = setTimeout(() => reject(new Error("answer is blocked by session/close")), 3_000);
+      }),
+    ]);
+    assert.equal(result.text, "Hello world");
+    await waitFor(() => existsSync(`${gate}.requested`), "session close request");
+    let flushed = false;
+    const flush = flushVibeTeardowns().then(() => { flushed = true; });
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    assert.equal(flushed, false, "shutdown stopped tracking the blocked close");
+    writeFileSync(gate, "");
+    await flush;
+    assert.equal(agent.report().closeSession, true);
+  } finally {
+    clearTimeout(timer);
+    writeFileSync(gate, "");
+    await run.catch(() => undefined);
+    await flushVibeTeardowns();
+    agent.cleanup();
+  }
 });
 
 test("returns the answer without waiting for the agent to die", async () => {

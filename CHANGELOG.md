@@ -2,12 +2,16 @@
 
 ## [0.3.2] - 2026-11-28
 
-- A finished `vibe` tool call no longer waits for the agent to exit. The answer
-  is done when the agent has answered; closing the process afterwards measured
-  81ms for `session/close` plus 1021ms of SIGTERM-to-exit, all of it latency the
-  caller paid after the result already existed. The shutdown is now scheduled
-  and `session_shutdown` drains whatever is still in flight, so nothing is left
-  running. Measured on a real call: the tool returns 1.45s sooner.
+- A finished `vibe` tool call returns before `session/close` or process exit.
+  Pi drains both on shutdown, so even an unresponsive close cannot hold the
+  result or cancellation message.
+- ACP startup and configuration requests default to 30s instead of 120s.
+  Timeout errors distinguish startup, configuration, and prompt failures;
+  the debug log records the timed-out ACP method. Prompt deadlines are unchanged.
+- A provider turn waiting for prewarm or another turn can be cancelled without
+  interrupting the other work or letting later turns jump the queue.
+- Resetting or switching away from Vibe cancels an in-flight prewarm and waits
+  for the child to exit instead of leaving it alive until the handshake times out.
 
 ## [0.3.1] - 2026-11-28
 

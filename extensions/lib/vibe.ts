@@ -1,6 +1,7 @@
 import { statSync } from "node:fs";
 import { AcpAbortError, AcpClient, AcpTimeoutError } from "./acp-client.js";
 import {
+  AGENT_METHODS,
   readUsageMeta,
   supportsSessionClose,
   type AcpConfigOption,
@@ -331,11 +332,8 @@ export async function runVibeTask(options: VibeRunOptions): Promise<VibeRunResul
       silentMs: Date.now() - lastUpdateAt,
     });
   } finally {
-    if (sessionId && closeSupported) {
-      await client?.closeSession(sessionId).catch(() => undefined);
-    }
-    // Deliberately not awaited: the answer already exists.
-    if (client) scheduleTeardown(client);
+    // A stuck close must not delay delivery of the result, error, or cancellation.
+    if (client) scheduleTeardown(client, closeSupported ? sessionId : undefined);
   }
 }
 
@@ -581,6 +579,18 @@ export function explainTurnError(
 ): Error {
   if (error instanceof VibeAcpError) return error;
   if (error instanceof AcpTimeoutError) {
+    switch (error.method) {
+      case AGENT_METHODS.initialize:
+      case AGENT_METHODS.newSession:
+        return new VibeAcpError(`${error.message}. Vibe startup stalled before the prompt was sent.`);
+      case AGENT_METHODS.setConfigOption:
+      case AGENT_METHODS.setSessionMode:
+        return new VibeAcpError(`${error.message}. Vibe did not finish applying its session settings.`);
+      case AGENT_METHODS.prompt:
+        break;
+      default:
+        return new VibeAcpError(error.message);
+    }
     // A deadline that fires after total silence is not a long task: nothing came
     // back at all. Saying which one it was is the difference between waiting for
     // a slow model and killing a stuck process.
@@ -612,20 +622,17 @@ export function explainTurnError(
   return new VibeAcpError(message);
 }
 
-/**
- * Agents whose shutdown was started but not awaited.
- *
- * A one-shot run is done when the agent has answered; waiting for the process to
- * die after that is pure latency for the caller (measured: 1021ms of
- * SIGTERM-to-exit after an 81ms `session/close`). The shutdown still happens,
- * and `flushVibeTeardowns()` lets the host wait for any that are outstanding
- * when it goes away, so nothing is left running.
- */
+/** Tracks one-shot agents through session close and process disposal. */
 const pendingTeardowns = new Set<Promise<void>>();
 
-function scheduleTeardown(client: AcpClient): void {
-  const task = client
-    .dispose()
+function scheduleTeardown(client: AcpClient, sessionId?: string): void {
+  const task = (async () => {
+    try {
+      if (sessionId) await client.closeSession(sessionId);
+    } finally {
+      await client.dispose();
+    }
+  })()
     .catch(() => undefined)
     .finally(() => {
       pendingTeardowns.delete(task);

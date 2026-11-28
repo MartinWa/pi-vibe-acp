@@ -6,7 +6,7 @@
  * occasionally badly-behaved) agent, and writes a JSON report on exit so tests
  * can assert what the client actually sent it.
  */
-import { appendFileSync, writeFileSync } from "node:fs";
+import { appendFileSync, existsSync, writeFileSync } from "node:fs";
 import { createInterface } from "node:readline";
 
 const argv = process.argv.slice(2);
@@ -30,6 +30,7 @@ const turnDelay = Number(flag("--turn-delay") ?? 0);
 // Delay shutdown after stdin closes, so a client that defers teardown is
 // observably different from one that waits for the process to die.
 const exitDelay = Number(flag("--exit-delay") ?? 0);
+const closeGate = flag("--close-gate");
 
 const report = {
   behavior,
@@ -536,6 +537,17 @@ function handle(message) {
     case "session/close":
       if (behavior === "no-close") {
         respondError(message.id, -32601, "session/close unsupported");
+        return;
+      }
+      if (closeGate) {
+        writeFileSync(`${closeGate}.requested`, "");
+        const timer = setInterval(() => {
+          if (!existsSync(closeGate)) return;
+          clearInterval(timer);
+          report.closeSession = true;
+          respond(message.id, {});
+        }, 10);
+        timer.unref();
         return;
       }
       report.closeSession = true;

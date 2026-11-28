@@ -1,4 +1,5 @@
 import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
+import { debugLog } from "./debug.js";
 import {
   AGENT_METHODS,
   CLIENT_METHODS,
@@ -29,9 +30,12 @@ export class AcpError extends Error {
 }
 
 export class AcpTimeoutError extends AcpError {
+  readonly method: string;
+
   constructor(method: string, timeoutMs: number) {
     super(`${method} did not answer within ${formatTimeout(timeoutMs)}`);
     this.name = "AcpTimeoutError";
+    this.method = method;
   }
 }
 
@@ -50,7 +54,9 @@ export class AcpAbortError extends AcpError {
 /** A frame larger than this is a bug or a runaway agent, not real traffic. */
 const MAX_FRAME_BYTES = 16 * 1024 * 1024;
 const STDERR_TAIL_BYTES = 8 * 1024;
-const DEFAULT_REQUEST_TIMEOUT_MS = 120_000;
+// Control requests should not wait as long as model turns. Prompt callers
+// supply their own budget and session close has its own shorter deadline.
+const DEFAULT_REQUEST_TIMEOUT_MS = 30_000;
 const DEFAULT_ABORT_GRACE_MS = 5_000;
 const TERMINATE_GRACE_MS = 2_500;
 
@@ -341,6 +347,7 @@ export class AcpClient {
 
       if (timeoutMs > 0) {
         pending.timer = setTimeout(() => {
+          debugLog("acp.timeout", { method, timeoutMs });
           settle(() => reject(new AcpTimeoutError(method, timeoutMs)));
         }, timeoutMs);
         pending.timer.unref?.();
