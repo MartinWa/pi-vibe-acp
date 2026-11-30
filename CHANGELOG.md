@@ -1,5 +1,17 @@
 # Changelog
 
+## [0.3.3] - 2026-11-30
+
+- Fix Vibe provider turns that appeared to fill Pi's context window and triggered
+  unnecessary compaction. Pi now receives actual context occupancy, not the
+  sum of tokens processed across Vibe's model calls. `/vibe` shows model-call
+  usage separately.
+- Discover context limits from ACP without sending a prompt. The bundled
+  defaults now match the verified limits for Mistral Large 4 and Medium 3.5.
+- Old chats can show the inflated count until the next successful Vibe reply.
+  To avoid a compaction based on that old count, disable automatic compaction
+  for one reply with the fixed provider, then re-enable it.
+
 ## [0.3.2] - 2026-11-28
 
 - A finished `vibe` tool call returns before `session/close` or process exit.
