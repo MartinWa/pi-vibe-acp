@@ -248,7 +248,7 @@ try {
   const text2 = textOf(message2);
   const sessionAfterTurn2 = pool.getStatus(dir);
   console.log("text:", JSON.stringify(text2.trim()));
-  console.log("usage delta:", message2.usage, "cumulative:", sessionAfterTurn2?.cumulativeUsage);
+  console.log("Pi usage (totalTokens = context):", message2.usage, "cumulative spend:", sessionAfterTurn2?.cumulativeUsage);
   console.log("wall:", `${Date.now() - startedTurn2}ms`);
 
   if (message2.stopReason !== "stop") fail(`turn 2 stop reason ${message2.stopReason}`);
@@ -262,12 +262,13 @@ try {
     );
   }
   const cumulative = sessionAfterTurn2.cumulativeUsage?.totalTokens ?? 0;
-  if (cumulative <= message2.usage.totalTokens) {
-    fail(
-      `turn 2 billed ${message2.usage.totalTokens} of ${cumulative} cumulative tokens, so it replayed the transcript`,
-    );
+  const previous = sessionAfterTurn1.cumulativeUsage?.totalTokens ?? 0;
+  const turnSpend = cumulative - previous;
+  if (turnSpend <= 0) fail(`turn 2 did not report additional model-call usage: ${previous} → ${cumulative}`);
+  if (message2.usage.input + message2.usage.output !== message2.usage.totalTokens || message2.usage.cacheRead !== 0) {
+    fail("Pi's message usage should describe occupancy, not model-call spend");
   }
-  console.log(`reuse ok: session ${sessionAfterTurn2.sessionId} billed ${message2.usage.totalTokens} of ${cumulative} cumulative tokens`);
+  console.log(`reuse ok: session ${sessionAfterTurn2.sessionId} used ${turnSpend} of ${cumulative} model-call tokens on turn 2`);
 } finally {
   await pool.reset();
   if (pool.getStatus(dir)) fail("pool reset left a warm session behind");

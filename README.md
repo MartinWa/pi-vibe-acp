@@ -53,9 +53,9 @@ pi -e ./pi-extensions/pi-vibe-acp              # or try it for one invocation
 When `vibe-acp` is on `PATH` (or `VIBE_ACP_BIN` is set), the `vibe` provider is
 automatically available in `/model`.
 
-- **Live model & thinking discovery**: models and their supported thinking
-  levels are queried directly from `vibe-acp` so Pi's thinking picker only
-  offers levels each model actually supports.
+- **Live model discovery**: models, supported thinking levels, and reported
+  context limits are queried directly from `vibe-acp`, without sending a model
+  prompt. When a limit isn't reported, Pi uses the bundled model default.
 - **Warm ACP sessions**: consecutive turns in the same Pi conversation reuse
   the live `vibe-acp` session and send only the incremental delta, computing
   per-turn token deltas from Vibe's session-cumulative usage counters. A branch
@@ -213,10 +213,17 @@ counts that check needs.
 
 Two paths, two rules, because the model attribution differs.
 
-**Provider turns** are Pi's own turns on a `vibe/*` model, so their counts belong
-in Pi's `usage` — but only the delta for this turn. Vibe reports
-session-cumulative counters, so the provider subtracts the previous total; the
-second turn of a conversation bills its own prompt, not the whole transcript.
+**Provider turns** on `vibe/*` report context occupancy in Pi's usage fields.
+The provider uses Vibe's context reading, or estimates from Pi's transcript if
+Vibe doesn't report it. A single Vibe turn can make many model calls;
+summing their usage would inflate Pi's context meter and trigger unnecessary
+compaction. For actual model-call usage, check the warm session totals in
+`/vibe` instead.
+
+Older saved sessions can still show the inflated count until the next successful
+Vibe reply. If you're resuming one and want to avoid a compaction based on the
+old count, turn off automatic compaction for one Vibe reply, then turn it back on.
+No session history needs to be edited.
 
 **Tool calls** are a different model's work happening inside Pi's turn, so
 Vibe's counts land in the tool result's `details.usage` (input/output/total,

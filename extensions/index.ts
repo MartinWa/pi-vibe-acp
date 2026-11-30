@@ -401,6 +401,8 @@ export default function (pi: ExtensionAPI) {
             ? `warm session: ${warm.sessionId} (${[warm.applied.model, warm.applied.mode, warm.applied.thinking].filter(Boolean).join(" / ") || "active"})`
             : "warm session: none",
         ];
+        const modelCallUsage = formatUsage(warm?.cumulativeUsage);
+        if (modelCallUsage) lines.push(`warm session model-call usage: ${modelCallUsage}`);
         for (const option of doctor.configOptions) {
           const values = option.options?.map((choice) => choice.value) ?? [];
           lines.push(

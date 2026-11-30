@@ -81,6 +81,8 @@ export interface VibeProviderTurnResult {
   text: string;
   thinking: string;
   usageDelta?: AcpUsage;
+  /** Vibe's latest context occupancy for this turn, not model-call spend. */
+  contextTokens?: number;
   cumulativeUsage?: AcpUsage;
   applied: { mode?: string; model?: string; thinking?: string };
   /**
@@ -356,6 +358,7 @@ export class VibeSessionPool {
 
     const previousUsage = session.cumulativeUsage;
     let latestUsage = previousUsage;
+    let contextTokens: number | undefined;
     let text = "";
     let thinking = "";
     const toolTitles = new Map<string, string>();
@@ -368,6 +371,11 @@ export class VibeSessionPool {
       onUpdate: (update) => {
         const kind = update.sessionUpdate;
         if (kind === "usage_update") {
+          // Occupancy is a gauge, not a counter: it can shrink after compaction.
+          // Vibe reports zero when it has no measurement.
+          if (typeof update.used === "number" && Number.isSafeInteger(update.used) && update.used > 0) {
+            contextTokens = update.used;
+          }
           const meta = readUsageMeta(update);
           if (meta) {
             latestUsage = mergeUsage(latestUsage, {
@@ -483,6 +491,7 @@ export class VibeSessionPool {
           thinking,
           parks: boundary.parks,
           usageDelta,
+          contextTokens,
           cumulativeUsage: latestUsage,
           applied: { ...session.applied },
           commitSync: () => undefined,
@@ -507,6 +516,7 @@ export class VibeSessionPool {
         text,
         thinking,
         usageDelta,
+        contextTokens,
         cumulativeUsage: latestUsage,
         applied: { ...session.applied },
         commitSync: (assistantMessage) => {

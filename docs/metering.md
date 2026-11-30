@@ -56,9 +56,10 @@ direction obvious even for a single turn (~12–13k input tokens).
 2. **Run one sized turn** through this extension, then read
    `details.usage.totalTokens` from the tool result. For a larger signal, run
    several turns; the token count is reported per call. Provider turns
-   (`/model` → `vibe/*`) go through the same ACP session, but their counts land
-   in Pi's own usage field as the per-turn delta, so read those from Pi's usage
-   footer rather than from a tool result.
+   (`/model` → `vibe/*`) go through the same ACP session. Use the change in
+   **warm session model-call usage** from `/vibe` before and after the turn
+   (or its full total for a fresh ACP session). Pi's own usage fields measure
+   context occupancy, not spend.
 3. **Re-read the dashboard** after it settles (minutes, occasionally longer).
    The Vibe balance should have moved by roughly that run's cost. An API-balance
    move means the classification changed and the workflow now has ~1/10 of the

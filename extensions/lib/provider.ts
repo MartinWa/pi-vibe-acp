@@ -15,6 +15,7 @@ import {
   type ToolCall,
   type TranscriptContext,
 } from "@earendil-works/pi-ai";
+import { estimateTokens } from "@earendil-works/pi-coding-agent";
 import type { AcpClientCapabilities } from "./protocol.js";
 import {
   discoverVibeModels,
@@ -25,7 +26,7 @@ import {
   VIBE_PROVIDER_ID,
   type VibeModel,
 } from "./provider-models.js";
-import { VibeSessionPool } from "./provider-session.js";
+import { VibeSessionPool, type VibeProviderTurnResult } from "./provider-session.js";
 import { debugLog } from "./debug.js";
 import { formatDuration, previewText } from "./render.js";
 import { buildVibeSystemPrompt } from "./system-prompt.js";
@@ -147,6 +148,24 @@ function emptyUsage(): AssistantMessage["usage"] {
     totalTokens: 0,
     cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
   };
+}
+
+function applyTurnUsage(
+  output: AssistantMessage,
+  result: VibeProviderTurnResult,
+  messages: readonly Message[],
+): void {
+  const replyEstimate = estimateTokens(output);
+  const occupied = result.contextTokens ?? (result.cancelled
+    ? 0
+    : messages.reduce((sum, message) => sum + estimateTokens(message), replyEstimate));
+  // Pi uses totalTokens for the meter and input + cacheRead for silent
+  // overflow detection. Neither may carry Vibe's multi-call spend. ACP
+  // reports only combined occupancy, so estimate the visible reply portion
+  // and do not invent a cache split for the last model call.
+  output.usage.output = Math.min(occupied, replyEstimate);
+  output.usage.input = occupied - output.usage.output;
+  output.usage.totalTokens = occupied;
 }
 
 export function createVibeProvider(deps: CreateVibeProviderOptions): Provider<typeof VIBE_API_ID> {
@@ -394,12 +413,7 @@ export function createVibeRuntime(deps: CreateVibeProviderOptions): {
             stream.push({ type: "toolcall_start", contentIndex, partial: output });
             stream.push({ type: "toolcall_end", contentIndex, toolCall, partial: output });
           }
-          if (result.usageDelta) {
-            output.usage.input = result.usageDelta.inputTokens;
-            output.usage.output = result.usageDelta.outputTokens;
-            output.usage.cacheRead = result.usageDelta.cachedReadTokens ?? 0;
-            output.usage.totalTokens = result.usageDelta.totalTokens;
-          }
+          applyTurnUsage(output, result, context.messages);
           output.stopReason = "toolUse";
           stream.push({ type: "done", reason: "toolUse", message: output });
           stream.end();
@@ -425,12 +439,7 @@ export function createVibeRuntime(deps: CreateVibeProviderOptions): {
           stream.push({ type: "text_end", contentIndex: idx, content: fallback, partial: output });
         }
 
-        if (result.usageDelta) {
-          output.usage.input = result.usageDelta.inputTokens;
-          output.usage.output = result.usageDelta.outputTokens;
-          output.usage.cacheRead = result.usageDelta.cachedReadTokens ?? 0;
-          output.usage.totalTokens = result.usageDelta.totalTokens;
-        }
+        applyTurnUsage(output, result, context.messages);
 
         if (result.cancelled) {
           output.stopReason = "aborted";

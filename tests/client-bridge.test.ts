@@ -439,8 +439,10 @@ test("Vibe's write and command become Pi tool calls, and Pi's results answer the
     assert.match(text, /write=ok/);
     assert.match(text, /exit=0/);
     assert.match(text, /out=hello/);
-    // One Vibe session served all three Pi turns.
-    assert.equal(third.usage.input, 12);
+    // One Vibe session served all three Pi turns. Its spend is separate from
+    // the final Pi message's context estimate.
+    assert.equal(pool.getStatus(dir)?.cumulativeUsage?.inputTokens, 12);
+    assert.equal(third.usage.input + third.usage.output, third.usage.totalTokens);
   } finally {
     await pool.reset();
     rmSync(dir, { recursive: true, force: true });

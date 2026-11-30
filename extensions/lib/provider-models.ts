@@ -1,5 +1,6 @@
 import { accessSync, constants } from "node:fs";
 import { delimiter, isAbsolute, join } from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
 import type { Model, ModelThinkingLevel, ThinkingLevelMap } from "@earendil-works/pi-ai";
 import { AcpClient, resolveCommand } from "./acp-client.js";
 import { supportsSessionClose, type AcpConfigOption } from "./protocol.js";
@@ -23,6 +24,8 @@ const ALL_PI_THINKING_LEVELS: readonly ModelThinkingLevel[] = [
 
 const DEFAULT_CONTEXT_WINDOW = 256_000;
 const DEFAULT_MAX_TOKENS = 32_000;
+const WINDOW_UPDATE_GRACE_MS = 150;
+const WINDOW_PROBE_TIMEOUT_MS = 3_000;
 
 export interface DiscoveredVibeModel {
   id: string;
@@ -37,11 +40,13 @@ const FALLBACK_DISCOVERY: readonly DiscoveredVibeModel[] = [
     id: "mistral-large-4-0",
     name: "Mistral Large 4",
     thinkingLevels: ["low", "medium", "high"],
+    contextWindow: 400_000,
   },
   {
     id: "mistral-medium-latest",
     name: "Mistral Medium",
     thinkingLevels: ["off", "high"],
+    contextWindow: 202_144,
   },
   {
     id: "zai-glm-5-3",
@@ -92,7 +97,9 @@ export function modelFromDiscovery(info: DiscoveredVibeModel): VibeModel {
     input: ["text"],
     // Billing belongs to Vibe's account/subscription rather than Pi's direct API meter.
     cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-    contextWindow: info.contextWindow ?? DEFAULT_CONTEXT_WINDOW,
+    contextWindow: info.contextWindow
+      ?? FALLBACK_DISCOVERY.find((fallback) => fallback.id === info.id)?.contextWindow
+      ?? DEFAULT_CONTEXT_WINDOW,
     maxTokens: DEFAULT_MAX_TOKENS,
   };
 }
@@ -110,10 +117,8 @@ export interface DiscoverVibeModelsOptions {
 }
 
 /**
- * Query the live `vibe-acp` binary for its model list and per-model thinking levels.
- *
- * Uses one short-lived ACP session and switches `model` in place to read each model's
- * advertised `thinking` options without spawning multiple processes.
+ * Query the live `vibe-acp` binary for its model list, thinking levels, and context windows.
+ * Uses one ACP process and never sends a model prompt.
  */
 export async function discoverVibeModels(
   options: DiscoverVibeModelsOptions,
@@ -122,6 +127,16 @@ export async function discoverVibeModels(
   let sessionId: string | undefined;
   let closeSupported = false;
   let authMethodCount = 0;
+  let initialModelId: string | undefined;
+  let attemptedSwitch = false;
+  const windowsBySession = new Map<string, number>();
+  const readWindow = async (id: string): Promise<number | undefined> => {
+    // The session's usage update can arrive just before or after its response.
+    if (!windowsBySession.has(id)) {
+      await delay(WINDOW_UPDATE_GRACE_MS, undefined, { signal: options.signal });
+    }
+    return windowsBySession.get(id);
+  };
 
   try {
     client = new AcpClient({
@@ -129,6 +144,12 @@ export async function discoverVibeModels(
       args: options.args,
       cwd: options.cwd,
       env: options.env,
+      onSessionUpdate(id, update) {
+        const size = update.size;
+        if (update.sessionUpdate === "usage_update" && typeof size === "number" && Number.isSafeInteger(size) && size > 0) {
+          windowsBySession.set(id, size);
+        }
+      },
     });
     const init = await client.initialize(
       {
@@ -149,23 +170,47 @@ export async function discoverVibeModels(
     const choices = modelOption?.options ?? [];
     if (choices.length === 0) return [];
 
-    const initialModelId = typeof modelOption?.currentValue === "string"
-      ? modelOption.currentValue
-      : undefined;
+    initialModelId = readSelectedModel(initialOptions);
     const initialThinkingLevels = readThinkingLevels(initialOptions);
+    const initialWindow = initialModelId ? await readWindow(sessionId) : undefined;
+    const windowsByModel = new Map<string, number>();
+    if (initialModelId && initialWindow) windowsByModel.set(initialModelId, initialWindow);
 
     const discovered: VibeModel[] = [];
-    let switchedModel = false;
     for (const choice of choices) {
-      let thinkingLevels: string[];
-      if (choice.value === initialModelId) {
-        thinkingLevels = initialThinkingLevels;
-      } else {
+      let thinkingLevels = initialThinkingLevels;
+      let appliedModel = initialModelId;
+      if (choice.value !== initialModelId) {
+        attemptedSwitch = true;
         const updated = await client.setConfigOption(sessionId, "model", choice.value, {
           signal: options.signal,
         });
-        switchedModel = true;
         thinkingLevels = readThinkingLevels(updated ?? []);
+        appliedModel = readSelectedModel(updated ?? []);
+      }
+
+      // A model switch changes Vibe's default but does not send a reliably
+      // attributable usage update. A new session has its own ID and reports
+      // both the effective model (sometimes an alias) and its capacity.
+      let contextWindow = appliedModel ? windowsByModel.get(appliedModel) : undefined;
+      if (initialWindow && appliedModel && contextWindow === undefined) {
+        let probeId: string | undefined;
+        try {
+          const probe = await client.newSession(options.cwd, {
+            signal: options.signal,
+            timeoutMs: WINDOW_PROBE_TIMEOUT_MS,
+          });
+          probeId = probe.sessionId;
+          if (readSelectedModel(probe.configOptions ?? []) === appliedModel) {
+            contextWindow = await readWindow(probeId);
+            if (contextWindow !== undefined) windowsByModel.set(appliedModel, contextWindow);
+          }
+        } catch {
+          options.signal?.throwIfAborted();
+          // Capacity is optional: keep the model discoverable if probing fails.
+        } finally {
+          if (probeId && closeSupported) await client.closeSession(probeId).catch(() => undefined);
+        }
       }
 
       discovered.push(
@@ -174,27 +219,31 @@ export async function discoverVibeModels(
           name: choice.name || choice.value,
           description: choice.description ?? undefined,
           thinkingLevels,
+          contextWindow,
         }),
       );
-    }
-
-    // Vibe persists model selection to ~/.vibe/config.toml; restore the user's
-    // original model so discovery never silently changes their default.
-    if (switchedModel && initialModelId) {
-      await client.setConfigOption(sessionId, "model", initialModelId, {
-        signal: options.signal,
-      }).catch(() => undefined);
     }
 
     return discovered;
   } catch (error) {
     throw explainTurnError(error, authMethodCount);
   } finally {
+    // Vibe persists model selection. Restore even if discovery fails or is cancelled.
+    if (attemptedSwitch && sessionId && initialModelId) {
+      await client?.setConfigOption(sessionId, "model", initialModelId, {
+        timeoutMs: WINDOW_PROBE_TIMEOUT_MS,
+      }).catch(() => undefined);
+    }
     if (sessionId && closeSupported) {
       await client?.closeSession(sessionId).catch(() => undefined);
     }
     await client?.dispose();
   }
+}
+
+function readSelectedModel(configOptions: readonly AcpConfigOption[]): string | undefined {
+  const selected = configOptions.find((option) => option.id === "model")?.currentValue;
+  return typeof selected === "string" ? selected : undefined;
 }
 
 function readThinkingLevels(configOptions: readonly AcpConfigOption[]): string[] {

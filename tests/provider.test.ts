@@ -11,6 +11,7 @@ import {
   type Model,
   type TranscriptContext,
 } from "@earendil-works/pi-ai";
+import { calculateContextTokens, estimateTokens } from "@earendil-works/pi-coding-agent";
 import { createVibeProvider, VIBE_API_ID, VIBE_PROVIDER_ID } from "../extensions/lib/provider.js";
 import {
   buildThinkingLevelMap,
@@ -139,6 +140,28 @@ test("discoverVibeModels queries models and per-model thinking levels over ACP",
   ]);
 }));
 
+for (const [behavior, secondaryWindow] of [
+  ["discovery-window", 202_144],
+  ["discovery-window-invalid", 256_000],
+  ["discovery-window-mismatch", 256_000],
+] as const) {
+  test(`${behavior}: discover context windows without prompting`, withTempDir(async (dir) => {
+    const reportPath = join(dir, "report.json");
+    const models = await discoverVibeModels({
+      cwd: dir,
+      command: process.execPath,
+      args: [FAKE_AGENT, "--behavior", behavior, "--report", reportPath],
+    });
+    assert.deepEqual(models.map(({ id, contextWindow }) => [id, contextWindow]), [
+      ["fake-one", 400_000], ["fake-two", secondaryWindow],
+    ]);
+    const report = JSON.parse(readFileSync(reportPath, "utf8"));
+    assert.deepEqual(report.prompts, []);
+    assert.deepEqual(report.configOptions.map(({ value }: { value: string }) => value), ["fake-two", "fake-one"]);
+    assert.equal(report.methods.filter((method: string) => method === "session/close").length, 2);
+  }));
+}
+
 test("subtractUsage computes per-turn token deltas from session-cumulative counts", () => {
   const first = subtractUsage(
     { inputTokens: 100, outputTokens: 25, totalTokens: 125, cachedReadTokens: 10 },
@@ -165,6 +188,43 @@ test("prompt renderers format cold transcripts and keep single-user deltas clean
   const fp2 = fingerprintMessages([userMessage("b")]);
   assert.notEqual(fp1, fp2);
 });
+
+for (const behavior of ["provider-context", "provider-no-context"]) {
+  test(`${behavior}: Pi context does not count repeated model calls`, withTempDir(async (dir) => {
+    const pool = new VibeSessionPool();
+    try {
+      const provider = createVibeProvider({
+        pool,
+        getCwd: () => dir,
+        getSettings: () => ({ permission: "deny" }),
+        args: [FAKE_AGENT, "--behavior", behavior],
+      });
+      await provider.auth.apiKey!.resolve({
+        ctx: authCtx({ VIBE_ACP_BIN: process.execPath }),
+        signal: new AbortController().signal,
+      });
+      const messages = [userMessage("A tiny prompt")];
+      const events = await collectEvents(provider.streamSimple!(fakeModel(), transcript(messages)));
+      const done = events.at(-1);
+      assert.equal(done?.type, "done");
+      const { message } = done;
+      const expected = behavior === "provider-context"
+        ? 32_000
+        : [...messages, message].reduce((sum, entry) => sum + estimateTokens(entry), 0);
+      assert.equal(calculateContextTokens(message.usage), expected);
+      assert.equal(message.usage.input + message.usage.output, expected);
+      assert.equal(message.usage.cacheRead, 0);
+      assert.deepEqual(pool.getStatus(dir)?.cumulativeUsage, {
+        totalTokens: 1_310_846,
+        inputTokens: 1_302_686,
+        cachedReadTokens: 1_288_576,
+        outputTokens: 8_160,
+      });
+    } finally {
+      await pool.reset();
+    }
+  }));
+}
 
 test("provider streams thinking, text, status, and reuses warm session with delta usage", withTempDir(async (dir) => {
   const reportPath = join(dir, "report.json");
@@ -200,10 +260,9 @@ test("provider streams thinking, text, status, and reuses warm session with delt
   assert.equal(msg1.content[0]?.type, "thinking");
   assert.equal(msg1.content[1]?.type, "text");
   assert.match((msg1.content[1] as { text: string }).text, /reply 1:/);
-  assert.equal(msg1.usage.input, 100);
-  assert.equal(msg1.usage.output, 25);
-  assert.equal(msg1.usage.cacheRead, 10);
-  assert.equal(msg1.usage.totalTokens, 125);
+  assert.equal(msg1.usage.input + msg1.usage.output, 100);
+  assert.equal(msg1.usage.cacheRead, 0);
+  assert.equal(msg1.usage.totalTokens, 100);
   assert.ok(statuses.some((s) => s?.includes("read: file-1.ts")));
   assert.equal(statuses.at(-1), undefined);
 
@@ -216,11 +275,11 @@ test("provider streams thinking, text, status, and reuses warm session with delt
   assert.equal(done2?.type, "done");
   const msg2 = (done2 as Extract<AssistantMessageEvent, { type: "done" }>).message;
   assert.equal((msg2.content[1] as { text: string }).text, "reply 2: Second question");
-  // Turn 2 delta: 200-100=100 in, 50-25=25 out, 20-10=10 cached.
-  assert.equal(msg2.usage.input, 100);
-  assert.equal(msg2.usage.output, 25);
-  assert.equal(msg2.usage.cacheRead, 10);
-  assert.equal(msg2.usage.totalTokens, 125);
+  // Context grows even though the spend delta is the same as on turn 1.
+  assert.equal(msg2.usage.input + msg2.usage.output, 200);
+  assert.equal(msg2.usage.cacheRead, 0);
+  assert.equal(msg2.usage.totalTokens, 200);
+  assert.equal(pool.getStatus(dir)?.cumulativeUsage?.totalTokens, 250);
 
   await pool.reset();
   const report = JSON.parse(readFileSync(reportPath, "utf8"));

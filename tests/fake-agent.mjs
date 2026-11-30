@@ -93,6 +93,13 @@ const configOptions = () => [
 const thinkingLevelsFlag = flag("--thinking-levels");
 const thinkingCurrent = flag("--thinking-current");
 let options = configOptions();
+let discoverySessionCount = 0;
+const modelId = flag("--model-id");
+if (modelId) {
+  options = options.map((option) => option.id === "model"
+    ? { ...option, currentValue: modelId, options: [{ value: modelId, name: modelId }] }
+    : option);
+}
 if (thinkingLevelsFlag || thinkingCurrent) {
   options = options.map((option) => {
     if (option.id !== "thinking") return option;
@@ -286,7 +293,7 @@ function handlePrompt(message) {
     return;
   }
 
-  if (behavior === "provider-multi") {
+  if (behavior === "provider-multi" || behavior === "provider-context" || behavior === "provider-no-context") {
     update(sessionId, {
       sessionUpdate: "agent_thought_chunk",
       content: { type: "text", text: `thinking turn ${turnCount}` },
@@ -303,16 +310,23 @@ function handlePrompt(message) {
       content: { type: "text", text: `reply ${turnCount}: ${promptText}` },
     });
     // Session-cumulative usage grows each turn so tests can verify delta accounting.
-    const inputTokens = 100 * turnCount;
-    const outputTokens = 25 * turnCount;
+    const large = behavior !== "provider-multi";
+    const inputTokens = (large ? 1_302_686 : 100) * turnCount;
+    const outputTokens = (large ? 8_160 : 25) * turnCount;
+    const cachedReadTokens = (large ? 1_288_576 : 10) * turnCount;
     const totalTokens = inputTokens + outputTokens;
+    if (behavior === "provider-context") {
+      update(sessionId, { sessionUpdate: "usage_update", used: 180_000, size: 256_000 });
+    }
     update(sessionId, {
       sessionUpdate: "usage_update",
-      _meta: { promptTokens: inputTokens, completionTokens: outputTokens, cachedTokens: 10 * turnCount, totalTokens },
+      used: behavior === "provider-context" ? 32_000 : large ? 0 : 100 * turnCount,
+      size: 256_000,
+      _meta: { promptTokens: inputTokens, completionTokens: outputTokens, cachedTokens: cachedReadTokens, totalTokens },
     });
     respond(message.id, {
       stopReason: "end_turn",
-      usage: { inputTokens, outputTokens, cachedReadTokens: 10 * turnCount, totalTokens },
+      usage: { inputTokens, outputTokens, cachedReadTokens, totalTokens },
     });
     return;
   }
@@ -456,10 +470,16 @@ function handle(message) {
       }
       return;
 
-    case "session/new":
+    case "session/new": {
       report.newSession = message.params;
+      const sizing = behavior.startsWith("discovery-window");
+      const sessionId = sizing ? `size-probe-${++discoverySessionCount}` : "fake-session";
+      const secondary = discoverySessionCount > 1;
+      if (sizing && !secondary) {
+        update(sessionId, { sessionUpdate: "usage_update", used: 0, size: 400_000 });
+      }
       respond(message.id, {
-        sessionId: "fake-session",
+        sessionId,
         modes: {
           currentModeId: "accept-edits",
           availableModes: [
@@ -470,9 +490,17 @@ function handle(message) {
         },
         // "modes-only" models an agent that never turned mode into a config
         // option; ACP keeps the dedicated session/set_mode for exactly this.
-        configOptions: behavior === "modes-only" ? options.filter((o) => o.id !== "mode") : options,
+        configOptions: behavior === "modes-only" ? options.filter((o) => o.id !== "mode")
+          : behavior === "discovery-window-mismatch" && secondary ? configOptions() : options,
       });
+      if (sizing && secondary) {
+        setTimeout(() => {
+          update(sessionId, { sessionUpdate: "usage_update", used: 0, size: behavior === "discovery-window-invalid" ? -1 : 202_144 });
+          update("another-session", { sessionUpdate: "usage_update", used: 0, size: 999_999 });
+        }, 10);
+      }
       return;
+    }
 
     case "session/set_mode": {
       const { modeId } = message.params ?? {};
