@@ -1,6 +1,6 @@
 # Changelog
 
-## [0.3.4] - 2026-12-02
+## [0.3.5] - 2026-12-02
 
 - Token counts no longer understate every turn after the first. `vibe-acp`
   3.2.0 reports this turn's usage and the session's cumulative counters
