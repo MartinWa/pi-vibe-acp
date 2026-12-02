@@ -1,5 +1,17 @@
 # Changelog
 
+## [Unreleased]
+
+- Token counts no longer understate every turn after the first. `vibe-acp`
+  3.2.0 reports this turn's usage and the session's cumulative counters
+  separately (mistralai/mistral-vibe#1447); the bridge treated both as totals,
+  so `/vibe`'s warm-session line showed one turn's input and output next to the
+  session total, and a second turn of similar size reported zero new tokens.
+  The prompt result is now folded onto the counters instead of replacing them.
+  Agents that still echo session totals are recognised and handled the same way.
+- For the API-versus-allowance check, trust the Mistral dashboard balances;
+  `/vibe` reports what the agent said, not what the account was billed.
+
 ## [0.3.3] - 2026-11-30
 
 - Fix Vibe provider turns that appeared to fill Pi's context window and triggered

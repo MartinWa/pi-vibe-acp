@@ -265,6 +265,9 @@ export async function runVibeTask(options: VibeRunOptions): Promise<VibeRunResul
 
     let stopReason = "end_turn";
     let cancelled = false;
+    // Cumulative counters as they stood before this prompt, so a per-turn
+    // result can be folded onto them when no newer report arrives.
+    const usageBeforePrompt = usage;
     const heartbeat = options.onProgress
       ? setInterval(() => emit(true), HEARTBEAT_MS)
       : undefined;
@@ -276,8 +279,9 @@ export async function runVibeTask(options: VibeRunOptions): Promise<VibeRunResul
       });
       stopReason = result.stopReason ?? "end_turn";
       cancelled = stopReason === "cancelled";
-      const finalUsage = result.usage;
-      if (finalUsage) usage = mergeUsage(usage, finalUsage);
+      // The prompt result's usage covers this turn; the counters seen during it
+      // are session-cumulative. Reconcile rather than merge the two shapes.
+      usage = reconcileTurnUsage(usageBeforePrompt, usage, result.usage ?? undefined).cumulative;
     } catch (error) {
       if (!(error instanceof AcpAbortError)) throw error;
       stopReason = "cancelled";
@@ -537,6 +541,9 @@ export async function applyConfig(
  * Usage arrives as reports carrying a total, per-side counts, or both. Vibe's are
  * session-cumulative, so the newest per-side counts win; fields a report omits
  * keep their last value, and the total never shrinks.
+ *
+ * Use this only for cumulative counters (`usage_update` meta). A prompt result
+ * carries this turn alone — see {@link reconcileTurnUsage}.
  */
 export function mergeUsage(
   previous: AcpUsage | undefined,
@@ -561,6 +568,122 @@ export function mergeUsage(
     totalTokens,
     cachedReadTokens: next.cachedReadTokens ?? previous?.cachedReadTokens,
   };
+}
+
+/** Sum two cumulative-counter shaped values, field by field. */
+export function addUsage(
+  base: AcpUsage | undefined,
+  delta: AcpUsage | undefined,
+): AcpUsage | undefined {
+  if (!base) return delta ? { ...delta } : undefined;
+  if (!delta) return { ...base };
+  const inputTokens = base.inputTokens + delta.inputTokens;
+  const outputTokens = base.outputTokens + delta.outputTokens;
+  const totalTokens = Math.max(base.totalTokens + delta.totalTokens, inputTokens + outputTokens);
+  const cached = base.cachedReadTokens !== undefined || delta.cachedReadTokens !== undefined
+    ? (base.cachedReadTokens ?? 0) + (delta.cachedReadTokens ?? 0)
+    : undefined;
+  return {
+    inputTokens,
+    outputTokens,
+    totalTokens,
+    ...(cached !== undefined ? { cachedReadTokens: cached } : {}),
+  };
+}
+
+/**
+ * Compute per-turn token usage from session-cumulative usage counters.
+ *
+ * Counters can shrink when a session is reloaded or a slash command re-baselines
+ * them, so every subtraction clamps at zero.
+ */
+export function subtractUsage(
+  current: AcpUsage | undefined,
+  previous: AcpUsage | undefined,
+): AcpUsage | undefined {
+  if (!current) return undefined;
+  if (!previous) return { ...current };
+
+  const inputTokens = Math.max(0, current.inputTokens - previous.inputTokens);
+  const outputTokens = Math.max(0, current.outputTokens - previous.outputTokens);
+  const cachedReadTokens = current.cachedReadTokens !== undefined
+    ? Math.max(0, current.cachedReadTokens - (previous.cachedReadTokens ?? 0))
+    : undefined;
+  const totalTokens = Math.max(
+    0,
+    current.totalTokens - previous.totalTokens,
+    inputTokens + outputTokens,
+  );
+  if (!totalTokens && !inputTokens && !outputTokens) return undefined;
+  return {
+    inputTokens,
+    outputTokens,
+    totalTokens,
+    ...(cachedReadTokens !== undefined ? { cachedReadTokens } : {}),
+  };
+}
+
+/** One turn's usage, split by the question each number answers. */
+export interface ReconciledUsage {
+  /** Session-cumulative counters including this turn. */
+  cumulative?: AcpUsage;
+  /** What this turn alone spent. */
+  perTurn?: AcpUsage;
+}
+
+function sameCounters(a: AcpUsage, b: AcpUsage): boolean {
+  return a.inputTokens === b.inputTokens
+    && a.outputTokens === b.outputTokens
+    && a.totalTokens === b.totalTokens;
+}
+
+/**
+ * Reconcile a prompt result with the session-cumulative counters.
+ *
+ * ACP documents `PromptResponse.usage` as *this turn*, and `vibe-acp` 3.2.0
+ * reports it that way: a delta over the counters taken when the prompt arrived
+ * (mistralai/mistral-vibe#1447). 3.1.x echoed the session totals instead. The
+ * `usage_update` counter meta is cumulative in both.
+ *
+ * Treating the result as a total is what breaks second turns: the delta is
+ * smaller than the cumulative counters, so merging it replaces the input and
+ * output counts with this turn's spend and then subtracting the previous turn
+ * reports zero tokens spent.
+ *
+ * @param baseline counters before the turn started
+ * @param reported newest cumulative counters seen during the turn
+ * @param promptUsage the prompt result's usage, per the ACP contract
+ */
+export function reconcileTurnUsage(
+  baseline: AcpUsage | undefined,
+  reported: AcpUsage | undefined,
+  promptUsage: AcpUsage | undefined,
+): ReconciledUsage {
+  const snapshot = reported ?? baseline;
+  const advanced = snapshot !== undefined && !(baseline !== undefined && sameCounters(snapshot, baseline));
+  // An older agent echoes the totals verbatim, and those can only be recognised
+  // once counters newer than the baseline arrived. Without them the result is
+  // this turn's own spend by the ACP contract — and an agent that echoed its
+  // totals without advancing them spent nothing to add.
+  const echoedTotals = advanced
+    && promptUsage !== undefined
+    && snapshot !== undefined
+    && sameCounters(promptUsage, snapshot);
+
+  if (!promptUsage) {
+    return {
+      cumulative: snapshot,
+      perTurn: advanced ? subtractUsage(snapshot, baseline) : undefined,
+    };
+  }
+
+  if (echoedTotals) {
+    const cumulative = mergeUsage(snapshot, promptUsage);
+    return { cumulative, perTurn: subtractUsage(cumulative, baseline) };
+  }
+
+  const cumulative = advanced ? snapshot : addUsage(baseline, promptUsage);
+  return { cumulative, perTurn: { ...promptUsage } };
 }
 
 /** Failure with a message written for the model and the user, not a stack trace. */

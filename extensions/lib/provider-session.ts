@@ -26,6 +26,7 @@ import {
   decidePermission,
   explainTurnError,
   mergeUsage,
+  reconcileTurnUsage,
   stripAnsi,
   type VibePermission,
 } from "./vibe.js";
@@ -358,6 +359,7 @@ export class VibeSessionPool {
 
     const previousUsage = session.cumulativeUsage;
     let latestUsage = previousUsage;
+    let usageDelta: AcpUsage | undefined;
     let contextTokens: number | undefined;
     let text = "";
     let thinking = "";
@@ -473,10 +475,12 @@ export class VibeSessionPool {
         session.pending = undefined;
       }
 
-      if (boundary.kind === "done" && boundary.usage) {
-        latestUsage = mergeUsage(latestUsage, boundary.usage);
-      }
-      const usageDelta = subtractUsage(latestUsage, previousUsage);
+      const boundaryUsage = boundary.kind === "done" ? boundary.usage : undefined;
+      // A prompt result covers this turn while the counters seen during it are
+      // session-cumulative; treating one as the other reports zero tokens spent.
+      const reconciled = reconcileTurnUsage(previousUsage, latestUsage, boundaryUsage);
+      latestUsage = reconciled.cumulative;
+      usageDelta = reconciled.perTurn;
       session.cumulativeUsage = latestUsage;
 
       if (boundary.kind === "parked") {
@@ -912,35 +916,6 @@ function canContinueSession(
 
   const assistantFingerprint = fingerprintMessages([previousAssistant]);
   return assistantFingerprint === sync.syncedAssistantFingerprint;
-}
-
-/**
- * Compute per-turn token usage from Vibe's session-cumulative usage counters.
- */
-export function subtractUsage(
-  current: AcpUsage | undefined,
-  previous: AcpUsage | undefined,
-): AcpUsage | undefined {
-  if (!current) return undefined;
-  if (!previous) return { ...current };
-
-  const inputTokens = Math.max(0, current.inputTokens - previous.inputTokens);
-  const outputTokens = Math.max(0, current.outputTokens - previous.outputTokens);
-  const cachedReadTokens = current.cachedReadTokens !== undefined
-    ? Math.max(0, current.cachedReadTokens - (previous.cachedReadTokens ?? 0))
-    : undefined;
-  const totalTokens = Math.max(
-    0,
-    current.totalTokens - previous.totalTokens,
-    inputTokens + outputTokens,
-  );
-  if (!totalTokens && !inputTokens && !outputTokens) return undefined;
-  return {
-    inputTokens,
-    outputTokens,
-    totalTokens,
-    ...(cachedReadTokens !== undefined ? { cachedReadTokens } : {}),
-  };
 }
 
 /** Deterministic fingerprint of normalized conversation messages for warm-session reuse. */

@@ -23,9 +23,9 @@ import {
   fingerprintMessages,
   renderColdPrompt,
   renderDeltaPrompt,
-  subtractUsage,
   VibeSessionPool,
 } from "../extensions/lib/provider-session.js";
+import { reconcileTurnUsage, subtractUsage } from "../extensions/lib/vibe.js";
 import { delay, FAKE_AGENT, waitFor } from "./helpers.js";
 
 function withTempDir(fn: (dir: string) => Promise<void> | void) {
@@ -162,6 +162,39 @@ for (const [behavior, secondaryWindow] of [
   }));
 }
 
+test("reconciles a per-turn prompt result with session-cumulative counters", () => {
+  const baseline = { inputTokens: 8_100, outputTokens: 3, totalTokens: 8_103, cachedReadTokens: 7_000 };
+  const cumulative = { inputTokens: 16_200, outputTokens: 6, totalTokens: 16_206, cachedReadTokens: 14_000 };
+  const perTurn = { inputTokens: 8_100, outputTokens: 3, totalTokens: 8_103, cachedReadTokens: 7_000 };
+
+  // vibe-acp 3.2.x: the result is this turn, the counters are the session. The
+  // counters win for the cumulative figure and the result stays the delta —
+  // merging the two reported zero new tokens from the second turn on.
+  assert.deepEqual(reconcileTurnUsage(baseline, cumulative, perTurn), { cumulative, perTurn });
+
+  // No newer counters arrived, so the delta is folded onto the baseline.
+  assert.deepEqual(reconcileTurnUsage(baseline, baseline, perTurn), { cumulative, perTurn });
+
+  // vibe-acp 3.1.x echoed the session totals; they are only usable as a delta.
+  assert.deepEqual(reconcileTurnUsage(baseline, cumulative, cumulative), { cumulative, perTurn });
+
+  // No prompt result at all: the counters still carry the turn.
+  assert.deepEqual(reconcileTurnUsage(baseline, cumulative, undefined), { cumulative, perTurn });
+
+  // A first turn has nothing to subtract and both shapes coincide.
+  assert.deepEqual(reconcileTurnUsage(undefined, cumulative, cumulative), {
+    cumulative,
+    perTurn: cumulative,
+  });
+  assert.deepEqual(reconcileTurnUsage(undefined, cumulative, perTurn), { cumulative, perTurn });
+
+  // A turn that spent nothing reports nothing rather than zeros.
+  assert.deepEqual(reconcileTurnUsage(baseline, baseline, undefined), {
+    cumulative: baseline,
+    perTurn: undefined,
+  });
+});
+
 test("subtractUsage computes per-turn token deltas from session-cumulative counts", () => {
   const first = subtractUsage(
     { inputTokens: 100, outputTokens: 25, totalTokens: 125, cachedReadTokens: 10 },
@@ -287,6 +320,56 @@ test("provider streams thinking, text, status, and reuses warm session with delt
   assert.match(report.prompts[0], /Stay brief\./);
   assert.equal(report.prompts[1], "Second question");
   assert.equal(report.closeSession, true);
+}));
+
+test("provider counts a per-turn prompt result without losing the session totals", withTempDir(async (dir) => {
+  // Vibe 3.2.0 sends this turn's spend in the prompt result and the session's
+  // cumulative counters in `usage_update`. Treating the result as a total used
+  // to replace the input/output counts with one turn's spend, so every turn
+  // after the first looked like it spent far less than it did.
+  const pool = new VibeSessionPool();
+  const provider = createVibeProvider({
+    pool,
+    getCwd: () => dir,
+    getSettings: () => ({ permission: "deny" }),
+    args: [FAKE_AGENT, "--behavior", "provider-split-usage"],
+  });
+  await provider.auth.apiKey!.resolve({
+    ctx: authCtx({ VIBE_ACP_BIN: process.execPath }),
+    signal: new AbortController().signal,
+  });
+
+  const model = fakeModel("fake-one");
+  try {
+    const turn1Messages: Message[] = [systemMessage("Stay brief."), userMessage("First question")];
+    const done1 = (
+      await collectEvents(provider.streamSimple!(model, transcript(turn1Messages)))
+    ).at(-1);
+    assert.equal(done1?.type, "done");
+    const msg1 = (done1 as Extract<AssistantMessageEvent, { type: "done" }>).message;
+    assert.deepEqual(pool.getStatus(dir)?.cumulativeUsage, {
+      inputTokens: 100,
+      outputTokens: 25,
+      totalTokens: 125,
+      cachedReadTokens: 10,
+    });
+
+    const turn2Messages: Message[] = [...turn1Messages, msg1, userMessage("Second question")];
+    const done2 = (
+      await collectEvents(provider.streamSimple!(model, transcript(turn2Messages)))
+    ).at(-1);
+    assert.equal(done2?.type, "done");
+    // Both turns are counted: the counters are the session's, not one turn's.
+    assert.deepEqual(pool.getStatus(dir)?.cumulativeUsage, {
+      inputTokens: 200,
+      outputTokens: 50,
+      totalTokens: 250,
+      cachedReadTokens: 20,
+    });
+  } finally {
+    // A failing assertion must not leave the warm agent running.
+    await pool.reset();
+  }
 }));
 
 test("provider starts a fresh session when the transcript diverges", withTempDir(async (dir) => {

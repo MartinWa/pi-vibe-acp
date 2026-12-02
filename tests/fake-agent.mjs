@@ -216,6 +216,20 @@ function finishTurnNow(promptId, sessionId) {
     sessionUpdate: "agent_message_chunk",
     content: { type: "text", text: "world" },
   });
+  if (behavior === "usage-split") {
+    // Vibe 3.2.x: the counters are session-cumulative but the prompt result
+    // covers this turn alone, so a single turn's spend is a fraction of them.
+    update(sessionId, {
+      sessionUpdate: "usage_update",
+      _meta: { promptTokens: 1200, completionTokens: 34, cachedTokens: 0, totalTokens: 1234 },
+    });
+    pendingPromptId = null;
+    respond(promptId, {
+      stopReason: "end_turn",
+      usage: { inputTokens: 600, outputTokens: 17, totalTokens: 617 },
+    });
+    return;
+  }
   if (behavior === "usage-partial") {
     // Counts but no total, and no usage on the response: the client must sum them.
     update(sessionId, {
@@ -293,7 +307,12 @@ function handlePrompt(message) {
     return;
   }
 
-  if (behavior === "provider-multi" || behavior === "provider-context" || behavior === "provider-no-context") {
+  if (
+    behavior === "provider-multi"
+    || behavior === "provider-context"
+    || behavior === "provider-no-context"
+    || behavior === "provider-split-usage"
+  ) {
     update(sessionId, {
       sessionUpdate: "agent_thought_chunk",
       content: { type: "text", text: `thinking turn ${turnCount}` },
@@ -310,10 +329,13 @@ function handlePrompt(message) {
       content: { type: "text", text: `reply ${turnCount}: ${promptText}` },
     });
     // Session-cumulative usage grows each turn so tests can verify delta accounting.
-    const large = behavior !== "provider-multi";
-    const inputTokens = (large ? 1_302_686 : 100) * turnCount;
-    const outputTokens = (large ? 8_160 : 25) * turnCount;
-    const cachedReadTokens = (large ? 1_288_576 : 10) * turnCount;
+    const large = behavior !== "provider-multi" && behavior !== "provider-split-usage";
+    const perTurnInput = large ? 1_302_686 : 100;
+    const perTurnOutput = large ? 8_160 : 25;
+    const perTurnCached = large ? 1_288_576 : 10;
+    const inputTokens = perTurnInput * turnCount;
+    const outputTokens = perTurnOutput * turnCount;
+    const cachedReadTokens = perTurnCached * turnCount;
     const totalTokens = inputTokens + outputTokens;
     if (behavior === "provider-context") {
       update(sessionId, { sessionUpdate: "usage_update", used: 180_000, size: 256_000 });
@@ -326,7 +348,16 @@ function handlePrompt(message) {
     });
     respond(message.id, {
       stopReason: "end_turn",
-      usage: { inputTokens, outputTokens, cachedReadTokens, totalTokens },
+      // `provider-split-usage` sends this turn alone; the older behaviors echo
+      // the session totals, which is what vibe-acp ≤ 3.1.x did.
+      usage: behavior === "provider-split-usage"
+        ? {
+          inputTokens: perTurnInput,
+          outputTokens: perTurnOutput,
+          cachedReadTokens: perTurnCached,
+          totalTokens: perTurnInput + perTurnOutput,
+        }
+        : { inputTokens, outputTokens, cachedReadTokens, totalTokens },
     });
     return;
   }

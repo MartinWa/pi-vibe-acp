@@ -383,6 +383,25 @@ test("keeps usage reports that carry counts without a total", async () => {
   await cleanupAgent(agent);
 });
 
+test("reports this turn's usage without mixing it into the session totals", async () => {
+  // The prompt result covers one turn while the counters cover the session.
+  // Merging them reported one turn's input/output next to the session total.
+  const agent = fakeAgent("usage-split");
+  const result = await runVibeTask({
+    cwd: agent.dir,
+    prompt: "anything",
+    ...spawnSpec(agent),
+  });
+
+  assert.deepEqual(result.usage, {
+    inputTokens: 1_200,
+    outputTokens: 34,
+    totalTokens: 1_234,
+    cachedReadTokens: 0,
+  });
+  await cleanupAgent(agent);
+});
+
 test("reports the option value the agent accepted, not the one requested", async () => {
   const agent = fakeAgent("config-stale");
   const result = await runVibeTask({

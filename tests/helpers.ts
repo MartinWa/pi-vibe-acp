@@ -21,11 +21,13 @@ export type FakeBehavior =
   | "hang-init"
   | "ignore-cancel"
   | "usage-partial"
+  | "usage-split"
   | "config-stale"
   | "client-tools"
   | "no-close"
   // Provider and tool behaviours: reasoning plus a tool call, no permission ask.
-  | "provider-multi";
+  | "provider-multi"
+  | "provider-split-usage";
 
 export interface FakeAgent {
   /** Spawn spec: run the fake agent under the test runner's own node. */

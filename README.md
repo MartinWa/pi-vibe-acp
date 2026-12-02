@@ -218,7 +218,8 @@ The provider uses Vibe's context reading, or estimates from Pi's transcript if
 Vibe doesn't report it. A single Vibe turn can make many model calls;
 summing their usage would inflate Pi's context meter and trigger unnecessary
 compaction. For actual model-call usage, check the warm session totals in
-`/vibe` instead.
+`/vibe` instead — they are the agent's counters, so treat the dashboard as the
+billing record.
 
 Older saved sessions can still show the inflated count until the next successful
 Vibe reply. If you're resuming one and want to avoid a compaction based on the

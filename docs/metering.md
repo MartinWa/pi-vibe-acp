@@ -59,7 +59,9 @@ direction obvious even for a single turn (~12–13k input tokens).
    (`/model` → `vibe/*`) go through the same ACP session. Use the change in
    **warm session model-call usage** from `/vibe` before and after the turn
    (or its full total for a fresh ACP session). Pi's own usage fields measure
-   context occupancy, not spend.
+   context occupancy, not spend. These are the agent's own counters, not a
+   billing record: settle any question of what the account was charged against
+   the dashboard balance, never against `/vibe`.
 3. **Re-read the dashboard** after it settles (minutes, occasionally longer).
    The Vibe balance should have moved by roughly that run's cost. An API-balance
    move means the classification changed and the workflow now has ~1/10 of the
