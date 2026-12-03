@@ -12,7 +12,7 @@ import {
   type TranscriptContext,
 } from "@earendil-works/pi-ai";
 import { calculateContextTokens, estimateTokens } from "@earendil-works/pi-coding-agent";
-import { createVibeProvider, VIBE_API_ID, VIBE_PROVIDER_ID } from "../extensions/lib/provider.js";
+import { applyTurnUsage, createVibeProvider, VIBE_API_ID, VIBE_PROVIDER_ID } from "../extensions/lib/provider.js";
 import {
   buildThinkingLevelMap,
   discoverVibeModels,
@@ -245,8 +245,9 @@ for (const behavior of ["provider-context", "provider-no-context"]) {
         ? 32_000
         : [...messages, message].reduce((sum, entry) => sum + estimateTokens(entry), 0);
       assert.equal(calculateContextTokens(message.usage), expected);
-      assert.equal(message.usage.input + message.usage.output, expected);
-      assert.equal(message.usage.cacheRead, 0);
+      assert.equal(message.usage.input + message.usage.cacheRead + message.usage.output, expected);
+      const promptOccupied = expected - message.usage.output;
+      assert.equal(message.usage.cacheRead, Math.min(promptOccupied, Math.round((promptOccupied * 1_288_576) / 1_302_686)));
       assert.deepEqual(pool.getStatus(dir)?.cumulativeUsage, {
         totalTokens: 1_310_846,
         inputTokens: 1_302_686,
@@ -293,8 +294,8 @@ test("provider streams thinking, text, status, and reuses warm session with delt
   assert.equal(msg1.content[0]?.type, "thinking");
   assert.equal(msg1.content[1]?.type, "text");
   assert.match((msg1.content[1] as { text: string }).text, /reply 1:/);
-  assert.equal(msg1.usage.input + msg1.usage.output, 100);
-  assert.equal(msg1.usage.cacheRead, 0);
+  assert.equal(msg1.usage.input + msg1.usage.cacheRead + msg1.usage.output, 100);
+  assert.equal(msg1.usage.cacheRead, Math.round(((100 - msg1.usage.output) * 10) / 100));
   assert.equal(msg1.usage.totalTokens, 100);
   assert.ok(statuses.some((s) => s?.includes("read: file-1.ts")));
   assert.equal(statuses.at(-1), undefined);
@@ -309,8 +310,10 @@ test("provider streams thinking, text, status, and reuses warm session with delt
   const msg2 = (done2 as Extract<AssistantMessageEvent, { type: "done" }>).message;
   assert.equal((msg2.content[1] as { text: string }).text, "reply 2: Second question");
   // Context grows even though the spend delta is the same as on turn 1.
-  assert.equal(msg2.usage.input + msg2.usage.output, 200);
-  assert.equal(msg2.usage.cacheRead, 0);
+  assert.equal(msg2.usage.input + msg2.usage.cacheRead + msg2.usage.output, 200);
+  assert.equal(msg2.usage.output, 25);
+  assert.equal(msg2.usage.cacheRead, 10);
+  assert.equal(msg2.usage.input, 165);
   assert.equal(msg2.usage.totalTokens, 200);
   assert.equal(pool.getStatus(dir)?.cumulativeUsage?.totalTokens, 250);
 
@@ -321,6 +324,83 @@ test("provider streams thinking, text, status, and reuses warm session with delt
   assert.equal(report.prompts[1], "Second question");
   assert.equal(report.closeSession, true);
 }));
+
+test("applyTurnUsage propagates cachedReadTokens while preserving context occupancy", () => {
+  const makeMsg = () => ({
+    role: "assistant" as const,
+    content: [{ type: "text" as const, text: "OK" }],
+    api: VIBE_API_ID,
+    provider: VIBE_PROVIDER_ID,
+    model: "deepseek-v4-1-flash-1017",
+    usage: {
+      input: 0,
+      output: 0,
+      cacheRead: 0,
+      cacheWrite: 0,
+      totalTokens: 0,
+      cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+    },
+    stopReason: "stop" as const,
+    timestamp: 0,
+  });
+
+  // Single-call turn: exact cachedReadTokens and outputTokens preserved within occupied.
+  const single = makeMsg();
+  applyTurnUsage(single, {
+    sessionId: "s1",
+    stopReason: "end_turn",
+    cancelled: false,
+    reusedSession: true,
+    text: "OK",
+    thinking: "",
+    contextTokens: 17_166,
+    usageDelta: { inputTokens: 17_160, outputTokens: 6, totalTokens: 17_166, cachedReadTokens: 17_024 },
+    applied: {},
+    commitSync: () => undefined,
+  }, []);
+  assert.deepEqual(
+    { input: single.usage.input, output: single.usage.output, cacheRead: single.usage.cacheRead, total: single.usage.totalTokens },
+    { input: 136, output: 6, cacheRead: 17_024, total: 17_166 },
+  );
+  assert.equal(calculateContextTokens(single.usage), 17_166);
+
+  // Multi-call turn: totalTokens stays capped at occupied and cacheRead is scaled proportionally.
+  const multi = makeMsg();
+  applyTurnUsage(multi, {
+    sessionId: "s2",
+    stopReason: "end_turn",
+    cancelled: false,
+    reusedSession: true,
+    text: "OK",
+    thinking: "",
+    contextTokens: 10_000,
+    usageDelta: { inputTokens: 40_000, outputTokens: 2_000, totalTokens: 42_000, cachedReadTokens: 30_000 },
+    applied: {},
+    commitSync: () => undefined,
+  }, []);
+  assert.equal(multi.usage.totalTokens, 10_000);
+  assert.equal(multi.usage.input + multi.usage.cacheRead + multi.usage.output, 10_000);
+  assert.ok(multi.usage.cacheRead > 0 && multi.usage.cacheRead < 10_000);
+
+  // No cachedReadTokens reported: cacheRead remains 0.
+  const uncached = makeMsg();
+  applyTurnUsage(uncached, {
+    sessionId: "s3",
+    stopReason: "end_turn",
+    cancelled: false,
+    reusedSession: false,
+    text: "OK",
+    thinking: "",
+    contextTokens: 500,
+    usageDelta: { inputTokens: 490, outputTokens: 10, totalTokens: 500 },
+    applied: {},
+    commitSync: () => undefined,
+  }, []);
+  assert.deepEqual(
+    { input: uncached.usage.input, output: uncached.usage.output, cacheRead: uncached.usage.cacheRead, total: uncached.usage.totalTokens },
+    { input: 490, output: 10, cacheRead: 0, total: 500 },
+  );
+});
 
 test("provider counts a per-turn prompt result without losing the session totals", withTempDir(async (dir) => {
   // Vibe 3.2.0 sends this turn's spend in the prompt result and the session's
