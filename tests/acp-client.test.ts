@@ -189,3 +189,61 @@ test("a request after dispose fails instead of writing to a dead pipe", async ()
   await assert.rejects(client.request("session/new", {}), /connection is closed/);
   agent.cleanup();
 });
+
+test("session/prompt resets its inactivity deadline on session/update notifications", async (t) => {
+  const agent = fakeAgent("keepalive-updates");
+  t.after(agent.cleanup);
+  let updates = 0;
+  const client = connect(agent, {
+    onSessionUpdate: () => {
+      updates += 1;
+    },
+  });
+  try {
+    const session = await client.newSession(agent.dir);
+    // 6 updates spaced 80ms apart (~480ms) exceeds the 200ms inactivity timeout.
+    const prompt = await client.prompt(session.sessionId, "keep going", { timeoutMs: 200 });
+    assert.equal(prompt.stopReason, "end_turn");
+    assert.ok(updates >= 6, `expected at least 6 updates, got ${updates}`);
+  } finally {
+    await client.dispose();
+  }
+});
+
+test("session/prompt resets its inactivity deadline on incoming agent requests", async (t) => {
+  const agent = fakeAgent("keepalive-permission");
+  t.after(agent.cleanup);
+  const client = connect(agent, {
+    onPermissionRequest: async () => {
+      await delay(120);
+      return { outcome: "selected", optionId: "allow_once" };
+    },
+  });
+  try {
+    const session = await client.newSession(agent.dir);
+    const prompt = await client.prompt(session.sessionId, "need permission", { timeoutMs: 200 });
+    assert.equal(prompt.stopReason, "end_turn");
+  } finally {
+    await client.dispose();
+  }
+});
+
+test("aborting session/prompt prevents subsequent session/update notifications from re-arming the timeout", async (t) => {
+  const agent = fakeAgent("keepalive-abort");
+  t.after(agent.cleanup);
+  const client = connect(agent, { abortGraceMs: 220 });
+  const controller = new AbortController();
+  try {
+    const session = await client.newSession(agent.dir);
+    const pending = client.prompt(session.sessionId, "abort me", {
+      signal: controller.signal,
+      timeoutMs: 80,
+    });
+    setTimeout(() => controller.abort(), 40);
+    await assert.rejects(pending, AcpAbortError);
+    // Wait past the inactivity window to verify no stray timer fires.
+    await delay(120);
+  } finally {
+    await client.dispose();
+  }
+});

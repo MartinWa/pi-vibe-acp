@@ -127,6 +127,8 @@ interface PendingRequest {
   timer?: NodeJS.Timeout;
   abortGraceTimer?: NodeJS.Timeout;
   cleanup?: () => void;
+  activitySessionId?: string;
+  resetTimer?: () => void;
 }
 
 interface RequestOptions {
@@ -135,6 +137,9 @@ interface RequestOptions {
   /** Notification sent to the agent when `signal` aborts (e.g. session/cancel). */
   cancelMethod?: string;
   cancelParams?: Record<string, unknown>;
+  /** Reset the request timeout whenever activity arrives for this session. */
+  resetOnActivity?: boolean;
+  activitySessionId?: string;
 }
 
 /**
@@ -307,6 +312,8 @@ export class AcpClient {
         timeoutMs: options.timeoutMs,
         cancelMethod: AGENT_METHODS.cancel,
         cancelParams: { sessionId },
+        resetOnActivity: true,
+        activitySessionId: sessionId,
       },
     );
   }
@@ -334,23 +341,36 @@ export class AcpClient {
     const timeoutMs = options.timeoutMs ?? this.options.requestTimeoutMs;
 
     return new Promise<T>((resolve, reject) => {
+      let isSettled = false;
       const pending: PendingRequest = {
         method,
         resolve: resolve as (value: unknown) => void,
         reject,
+        activitySessionId: options.activitySessionId,
       };
 
       const settle = (fn: () => void) => {
+        if (isSettled) return;
+        isSettled = true;
         this.clearPending(id, pending);
         fn();
       };
 
-      if (timeoutMs > 0) {
+      const armTimer = () => {
+        if (pending.timer) clearTimeout(pending.timer);
+        if (isSettled || timeoutMs <= 0 || pending.abortGraceTimer) return;
         pending.timer = setTimeout(() => {
           debugLog("acp.timeout", { method, timeoutMs });
           settle(() => reject(new AcpTimeoutError(method, timeoutMs)));
         }, timeoutMs);
         pending.timer.unref?.();
+      };
+
+      if (timeoutMs > 0) {
+        if (options.resetOnActivity) {
+          pending.resetTimer = armTimer;
+        }
+        armTimer();
       }
 
       if (options.signal) {
@@ -365,6 +385,7 @@ export class AcpClient {
           // this request; the original deadline can no longer win the race.
           if (pending.timer) clearTimeout(pending.timer);
           pending.timer = undefined;
+          pending.resetTimer = undefined;
           try {
             this.send({
               jsonrpc: "2.0",
@@ -504,6 +525,7 @@ export class AcpClient {
     if (method !== CLIENT_METHODS.sessionUpdate) return;
     const payload = params as { sessionId?: string; update?: AcpSessionUpdate } | undefined;
     if (!payload?.sessionId || !payload.update) return;
+    this.touchActivity(payload.sessionId);
     this.options.onSessionUpdate?.(payload.sessionId, payload.update);
   }
 
@@ -512,6 +534,7 @@ export class AcpClient {
     method: string,
     params: unknown,
   ): Promise<void> {
+    this.touchActivity((params as { sessionId?: string } | undefined)?.sessionId);
     if (method === CLIENT_METHODS.requestPermission) {
       let outcome: AcpPermissionOutcome = { outcome: "cancelled" };
       try {
@@ -610,6 +633,16 @@ export class AcpClient {
     }
   }
 
+  private touchActivity(sessionId?: string): void {
+    for (const pending of this.pending.values()) {
+      if (!pending.resetTimer) continue;
+      if (sessionId && pending.activitySessionId && pending.activitySessionId !== sessionId) {
+        continue;
+      }
+      pending.resetTimer();
+    }
+  }
+
   private clearPending(id: JsonRpcId, pending: PendingRequest): void {
     this.pending.delete(id);
     if (pending.timer) clearTimeout(pending.timer);
@@ -618,6 +651,7 @@ export class AcpClient {
     pending.timer = undefined;
     pending.abortGraceTimer = undefined;
     pending.cleanup = undefined;
+    pending.resetTimer = undefined;
   }
 
   private settleAll(error: Error): void {
