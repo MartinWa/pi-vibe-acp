@@ -309,6 +309,7 @@ function handlePrompt(message) {
 
   if (
     behavior === "provider-multi"
+    || behavior === "provider-estimated-fit"
     || behavior === "provider-context"
     || behavior === "provider-no-context"
     || behavior === "provider-split-usage"
@@ -329,7 +330,7 @@ function handlePrompt(message) {
       content: { type: "text", text: `reply ${turnCount}: ${promptText}` },
     });
     // Session-cumulative usage grows each turn so tests can verify delta accounting.
-    const large = behavior !== "provider-multi" && behavior !== "provider-split-usage";
+    const large = behavior === "provider-context" || behavior === "provider-no-context";
     const perTurnInput = large ? 1_302_686 : 100;
     const perTurnOutput = large ? 8_160 : 25;
     const perTurnCached = large ? 1_288_576 : 10;
@@ -342,7 +343,7 @@ function handlePrompt(message) {
     }
     update(sessionId, {
       sessionUpdate: "usage_update",
-      used: behavior === "provider-context" ? 32_000 : large ? 0 : 100 * turnCount,
+      used: behavior === "provider-context" ? 32_000 : large || behavior === "provider-estimated-fit" ? 0 : 100 * turnCount,
       size: 256_000,
       _meta: { promptTokens: inputTokens, completionTokens: outputTokens, cachedTokens: cachedReadTokens, totalTokens },
     });
@@ -440,6 +441,49 @@ function handlePrompt(message) {
   if (behavior === "hang" || behavior === "ignore-cancel") {
     pendingPromptId = message.id;
     pendingPromptSession = sessionId;
+    return;
+  }
+
+  if (behavior === "keepalive-updates" || behavior === "keepalive-sessionless") {
+    let count = 0;
+    const iv = setInterval(() => {
+      count += 1;
+      if (behavior === "keepalive-sessionless") {
+        send({ jsonrpc: "2.0", id: 3000 + count, method: "unrelated/ping", params: {} });
+      } else {
+        update(sessionId, {
+          sessionUpdate: "agent_message_chunk",
+          content: { type: "text", text: "." },
+        });
+      }
+      if (count >= 6) {
+        clearInterval(iv);
+        respond(message.id, {
+          stopReason: "end_turn",
+          usage: { inputTokens: 10, outputTokens: 6, totalTokens: 16 },
+        });
+      }
+    }, 80);
+    return;
+  }
+
+  if (behavior === "keepalive-abort") {
+    pendingPromptId = message.id;
+    pendingPromptSession = sessionId;
+    const iv = setInterval(() => {
+      update(sessionId, {
+        sessionUpdate: "agent_message_chunk",
+        content: { type: "text", text: "." },
+      });
+    }, 40);
+    setTimeout(() => clearInterval(iv), 500);
+    return;
+  }
+
+  if (behavior === "keepalive-permission") {
+    pendingPromptId = message.id;
+    pendingPromptSession = sessionId;
+    setTimeout(() => requestPermission(sessionId, message.id), 120);
     return;
   }
 
@@ -624,7 +668,7 @@ function handle(message) {
     case "session/cancel":
       report.cancelReceived = true;
       // A wedged agent that ignores cancellation; the client must not hang on it.
-      if (behavior === "ignore-cancel") return;
+      if (behavior === "ignore-cancel" || behavior === "keepalive-abort") return;
       if (slowTimer) {
         clearTimeout(slowTimer);
         slowTimer = null;

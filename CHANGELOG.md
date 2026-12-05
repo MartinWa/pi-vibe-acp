@@ -8,6 +8,14 @@
   under that step's reasoning instead of appending to the earlier narration, and
   a trailing thought no longer triggers the empty-reply fallback.
 
+- Reset `session/prompt`'s inactivity timeout on updates and supported requests
+  for the same session. A separate 2h hard limit stops prompts even if the
+  agent stays active and reports that limit separately from inactivity.
+
+- Keep provider cache reads in `/vibe`'s model-call totals, separate from Pi's
+  context occupancy. Added regression coverage for turn-wide usage that fits
+  inside the occupancy but cannot be attributed to one model call.
+
 ## [0.3.5] - 2026-12-02
 
 - Token counts no longer understate every turn after the first. `vibe-acp`

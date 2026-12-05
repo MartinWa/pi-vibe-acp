@@ -162,7 +162,8 @@ function applyTurnUsage(
   // Pi uses totalTokens for the meter and input + cacheRead for silent
   // overflow detection. Neither may carry Vibe's multi-call spend. ACP
   // reports only combined occupancy, so estimate the visible reply portion
-  // and do not invent a cache split for the last model call.
+  // and do not invent a cache split for the last model call, even when
+  // the turn-wide spend fits inside that occupancy.
   output.usage.output = Math.min(occupied, replyEstimate);
   output.usage.input = occupied - output.usage.output;
   output.usage.totalTokens = occupied;

@@ -710,6 +710,9 @@ export function explainTurnError(
       case AGENT_METHODS.setSessionMode:
         return new VibeAcpError(`${error.message}. Vibe did not finish applying its session settings.`);
       case AGENT_METHODS.prompt:
+        if (error.kind === "hard-cap") {
+          return new VibeAcpError(`${error.message}. Retry with a smaller task.`);
+        }
         break;
       default:
         return new VibeAcpError(error.message);
@@ -726,7 +729,7 @@ export function explainTurnError(
         : "";
     return new VibeAcpError(
       `${error.message}${quiet}. Nothing is coming from vibe-acp: stop the turn and retry. ` +
-        "If this really is a long task, raise timeoutSeconds.",
+        "If the agent legitimately pauses longer between updates, raise timeoutSeconds.",
     );
   }
   const message = error instanceof Error ? error.message : String(error);
