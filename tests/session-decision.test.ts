@@ -268,10 +268,12 @@ test("a cancelled turn is reported as the reason its session went away", withTem
       turnOptions(dir, [userMessage("Slow task")], {
         args: [FAKE_AGENT, "--behavior", "slow", "--report", join(dir, REPORT)],
         abortGraceMs: 50,
+        timeoutMs: 2_000,
         signal: abort.signal,
+        // A text update proves this is a mid-prompt cancel, not a startup cancel.
+        onTextDelta: () => abort.abort(),
       }),
     );
-    setTimeout(() => abort.abort(), 60);
     const result = await turn;
 
     assert.equal(result.cancelled, true);

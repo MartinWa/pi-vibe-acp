@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import { setTimeout as delay } from "node:timers/promises";
 import type { AssistantMessage, Message, ToolResultMessage } from "@earendil-works/pi-ai";
 import { AcpAbortError, AcpClient, AcpTimeoutError, resolveCommand } from "./acp-client.js";
 import {
@@ -1017,7 +1018,8 @@ export class VibeSessionPool {
 
       if (raced.kind === "parked") {
         // Sibling calls from one model step arrive back to back; collect them
-        // into a single set of Pi tool calls instead of several rounds.
+        // into a single set of Pi tool calls instead of several rounds. Keep
+        // this wait alive even if the parked deadline closes the worker.
         await delay(PARK_COLLECT_MS);
         if (session.parkedExpiry) throw session.parkedExpiry;
         return { kind: "parked", parks: this.drainParks(session) };
@@ -1432,13 +1434,6 @@ export function matchDeliveries(
     if (call) deliveries.push({ call, result: message });
   }
   return deliveries;
-}
-
-function delay(ms: number): Promise<void> {
-  return new Promise((resolve) => {
-    const timer = setTimeout(resolve, ms);
-    timer.unref?.();
-  });
 }
 
 /**
