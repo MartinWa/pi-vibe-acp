@@ -126,13 +126,14 @@ test("a failed rebuild replaces the previous decision without exposing the launc
 
     await assert.rejects(pool.runTurn(turnOptions(dir, [userMessage("Different conversation")], {
       command: missingCommand,
+      capabilities: { fs: { writeTextFile: true } },
     })));
 
     const failed = pool.getLastDecision(dir);
     assert.notDeepEqual(failed, prior);
     assert.equal(failed?.reason, "open-failed");
     assert.equal(failed?.sessionId, undefined);
-    assert.match(describeSessionDecision(failed!), /^open failed · /);
+    assert.match(describeSessionDecision(failed!), /^open failed · could not open a new ACP session/);
     assert.ok(!JSON.stringify(failed).includes(SENTINEL));
   } finally {
     await pool.reset();

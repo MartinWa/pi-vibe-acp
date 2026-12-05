@@ -29,7 +29,7 @@ import {
   VIBE_API_ID,
 } from "../extensions/lib/provider.js";
 import { modelFromDiscovery } from "../extensions/lib/provider-models.js";
-import { isClientMethodAdvertised, VibeSessionPool } from "../extensions/lib/provider-session.js";
+import { describeSessionDecision, isClientMethodAdvertised, VibeSessionPool } from "../extensions/lib/provider-session.js";
 import { delay, FAKE_AGENT, waitFor } from "./helpers.js";
 
 test("client methods are limited to capabilities negotiated at initialize", () => {
@@ -465,48 +465,50 @@ test("Vibe's write and command become Pi tool calls, and Pi's results answer the
   }
 });
 
-test("a parked action is not judged by the prompt's inactivity deadline", async () => {
-  const dir = mkdtempSync(join(tmpdir(), "pi-vibe-bridge-parked-clock-"));
-  const pool = new VibeSessionPool();
-  const reportPath = join(dir, "report.json");
-  const spec = {
-    cwd: dir,
-    model: "fake-one",
-    permission: "approve" as const,
-    capabilities: { fs: { writeTextFile: true } },
-    command: process.execPath,
-    args: [FAKE_AGENT, "--behavior", "client-tools", "--report", reportPath],
-  };
-  const base = [systemMessage("Stay brief.", ["write"]), userMessage("do it")];
-  try {
-    const first = await pool.runTurn({
-      ...spec,
-      messages: base,
-      // Deliberately tight: the agent parks well inside this window, and the
-      // wait that follows is on Pi, so this clock must not decide its fate.
-      timeoutMs: 120,
-      parkedCallMs: 5_000,
-    });
-    assert.equal(first.stopReason, "tool_use");
-    const park = first.parks?.[0];
-    assert.ok(park, "the agent asked Pi to do nothing");
+for (const parkedCallMs of [5_000, 0]) {
+  test(`parked waits ignore the inactivity deadline (parkedCallMs=${parkedCallMs})`, async () => {
+    const dir = mkdtempSync(join(tmpdir(), "pi-vibe-bridge-parked-clock-"));
+    const pool = new VibeSessionPool();
+    const reportPath = join(dir, "report.json");
+    const spec = {
+      cwd: dir,
+      model: "fake-one",
+      permission: "approve" as const,
+      capabilities: { fs: { writeTextFile: true } },
+      command: process.execPath,
+      args: [FAKE_AGENT, "--behavior", "client-tools", "--report", reportPath],
+    };
+    const base = [systemMessage("Stay brief.", ["write"]), userMessage("do it")];
+    try {
+      const first = await pool.runTurn({
+        ...spec,
+        messages: base,
+        // Deliberately tight: the agent parks well inside this window, and the
+        // wait that follows is on Pi, so this clock must not decide its fate.
+        timeoutMs: 120,
+        parkedCallMs,
+      });
+      assert.equal(first.stopReason, "tool_use");
+      const park = first.parks?.[0];
+      assert.ok(park, "the agent asked Pi to do nothing");
 
-    // Pi takes far longer than the prompt's 120ms inactivity window to answer.
-    await delay(400);
+      // Pi takes far longer than the prompt's 120ms inactivity window to answer.
+      await delay(400);
 
-    const resumed = await pool.runTurn({
-      ...spec,
-      messages: [...base, toolResult(park.id, "Wrote note.txt")],
-      timeoutMs: 5_000,
-      parkedCallMs: 5_000,
-    });
-    assert.equal(resumed.stopReason, "end_turn", "the parked wait was killed by the inactivity deadline");
-    assert.match(resumed.text, /write=ok/, "the resumed turn never saw Pi's result");
-  } finally {
-    await pool.reset();
-    rmSync(dir, { recursive: true, force: true });
-  }
-});
+      const resumed = await pool.runTurn({
+        ...spec,
+        messages: [...base, toolResult(park.id, "Wrote note.txt")],
+        timeoutMs: 5_000,
+        parkedCallMs,
+      });
+      assert.equal(resumed.stopReason, "end_turn", "the parked wait was killed by the inactivity deadline");
+      assert.match(resumed.text, /write=ok/, "the resumed turn never saw Pi's result");
+    } finally {
+      await pool.reset();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+}
 
 test("a parked action whose answer never arrives fails on its own deadline and drops the worker", async () => {
   const dir = mkdtempSync(join(tmpdir(), "pi-vibe-bridge-parked-deadline-"));
@@ -535,6 +537,10 @@ test("a parked action whose answer never arrives fails on its own deadline and d
 
     await waitFor(() => pool.getStatus(dir) === undefined, "the abandoned worker to be dropped");
 
+    const expired = pool.getLastDecision(dir);
+    assert.equal(expired?.reason, "parked-expiry");
+    assert.match(describeSessionDecision(expired!), /^closed · .*parked action/);
+
     // The agent is answered rather than left blocked on a request nobody owns.
     await waitFor(() => {
       try {
@@ -546,6 +552,38 @@ test("a parked action whose answer never arrives fails on its own deadline and d
     const report = JSON.parse(readFileSync(reportPath, "utf8"));
     assert.match(report.clientToolResults[0].error?.message ?? "", /did not report a result/);
     assert.equal(report.clientToolResults[0].error?.code, -32603);
+
+    const rebuilt = await pool.runTurn({
+      ...spec,
+      args: [FAKE_AGENT, "--behavior", "provider-multi", "--report", join(dir, "new.json")],
+      messages: [userMessage("Next question")],
+    });
+    assert.equal(rebuilt.stopReason, "end_turn");
+    const decision = pool.getLastDecision(dir);
+    assert.equal(decision?.reason, "parked-expiry");
+    assert.match(describeSessionDecision(decision!), /^rebuilt · .*parked action/);
+  } finally {
+    await pool.reset();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("a deadline during batch collection does not hand Pi an empty tool turn", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "pi-vibe-bridge-parked-batch-"));
+  const pool = new VibeSessionPool();
+  try {
+    await assert.rejects(pool.runTurn({
+      cwd: dir,
+      model: "fake-one",
+      permission: "approve",
+      capabilities: { fs: { writeTextFile: true } },
+      command: process.execPath,
+      args: [FAKE_AGENT, "--behavior", "client-tools", "--report", join(dir, "report.json")],
+      messages: [userMessage("do it")],
+      parkedCallMs: 30,
+    }), /Pi did not report a result.*30ms/);
+    assert.equal(pool.getStatus(dir), undefined);
+    assert.equal(pool.getLastDecision(dir)?.reason, "parked-expiry");
   } finally {
     await pool.reset();
     rmSync(dir, { recursive: true, force: true });

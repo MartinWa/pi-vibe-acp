@@ -5,12 +5,13 @@
 - Reuse a warm agent only when it was launched the same way. The pool keyed
   sessions by working directory alone, so a turn that asked for a different
   `VIBE_ACP_BIN`, a different argument list, a different `PATH`/`HOME`/
-  `XDG_CONFIG_HOME`/`VIBE_HOME`, or a different ACP client name was served by the agent
-  already running from the old launch. The launch profile is now part of the
+  `XDG_CONFIG_HOME`/`VIBE_HOME`, or a different ACP client name or version was
+  served by the agent already running from the old launch. The profile is now part of the
   compatibility check, and a mismatched session is closed and disposed before
   its replacement starts. The profile matches what the agent was actually
   spawned with: an omitted `env` means `process.env`, and the client name is the
-  one `initialize` announced.
+  one `initialize` announced. Windows launch environment keys are compared
+  case-insensitively.
 
 - Close a warm worker that nothing prompts. Staying on a `vibe/*` model used to
   hold an agent (160-280 MB) for the life of the Pi session; a worker idle for
@@ -41,8 +42,8 @@
 
 - `/vibe` now says why the last turn kept or rebuilt its warm ACP session:
   reused, resumed after a delegated action, adopted a prewarmed agent, cold
-  start, transcript divergence, changed client tools, or an abandoned parked
-  turn, and whether the session then closed after a cancel, timeout, or error.
+  start, transcript divergence, changed client tools, or an abandoned or expired
+  parked turn, and whether the session then closed after a cancel, timeout, or error.
   The decision was already visible in `PI_VIBE_ACP_DEBUG` logs but not on
   screen. This is diagnostics only: the reuse predicate and rebuild rule are
   unchanged, and the line is a fixed reason vocabulary with no prompts,
