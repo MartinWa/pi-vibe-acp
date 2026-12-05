@@ -31,6 +31,10 @@ const turnDelay = Number(flag("--turn-delay") ?? 0);
 // observably different from one that waits for the process to die.
 const exitDelay = Number(flag("--exit-delay") ?? 0);
 const closeGate = flag("--close-gate");
+// Hold the config write that sets `--config-gate-value` until the gate file
+// exists, so a test controls how long a session's settings restore takes.
+const configGate = flag("--config-gate");
+const configGateValue = flag("--config-gate-value");
 
 const report = {
   behavior,
@@ -251,6 +255,21 @@ function finishTurnNow(promptId, sessionId) {
     stopReason: "end_turn",
     usage: { inputTokens: 1200, outputTokens: 34, totalTokens: 1234 },
   });
+}
+
+/** Apply one accepted config write and report the resulting options. */
+function applyConfigOption(id, configId, value) {
+  report.configOptions.push({ configId, value });
+  if (behavior === "config-stale") {
+    // The agent keeps its own value and reports it back; the client must not
+    // claim the requested value was applied.
+    respond(id, { configOptions: options });
+    return;
+  }
+  options = options.map((candidate) =>
+    candidate.id === configId ? { ...candidate, currentValue: value } : candidate,
+  );
+  respond(id, { configOptions: options });
 }
 
 function handlePrompt(message) {
@@ -647,17 +666,17 @@ function handle(message) {
         respondError(message.id, -32602, `unsupported ${configId}=${value}`);
         return;
       }
-      report.configOptions.push({ configId, value });
-      if (behavior === "config-stale") {
-        // The agent keeps its own value and reports it back; the client must not
-        // claim the requested value was applied.
-        respond(message.id, { configOptions: options });
+      if (configGate && (!configGateValue || String(value) === configGateValue)) {
+        writeFileSync(`${configGate}.requested`, JSON.stringify({ configId, value }));
+        const timer = setInterval(() => {
+          if (!existsSync(configGate)) return;
+          clearInterval(timer);
+          applyConfigOption(message.id, configId, value);
+        }, 10);
+        timer.unref();
         return;
       }
-      options = options.map((candidate) =>
-        candidate.id === configId ? { ...candidate, currentValue: value } : candidate,
-      );
-      respond(message.id, { configOptions: options });
+      applyConfigOption(message.id, configId, value);
       return;
     }
 

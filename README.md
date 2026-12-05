@@ -188,9 +188,11 @@ through the same mutation. Two guards keep that off your CLI defaults:
 - Model *listing* probes each model's thinking levels on a scratch session and
   then restores your original model, so opening `/model` changes nothing.
 - Closing a warm session restores the model and thinking level that were
-  persisted before it — every `/vibe reset`, session end, and abort. While a Pi
-  session runs on a `vibe/*` model, `~/.vibe/config.toml` names that model; it
-  goes back when the session does.
+  persisted before it — every `/vibe reset`, session end, idle reap, and abort.
+  While a Pi session runs on a `vibe/*` model, `~/.vibe/config.toml` names that
+  model; it goes back when the session does. A worker opened while an old one is
+  still restoring waits for that write instead of reading the value it is
+  replacing.
 
 Thinking is only sent when Pi actually picked a level. With no level selected,
 Vibe keeps whatever it had, instead of being reset to `off`.
@@ -243,6 +245,15 @@ Vibe kept a different model or mode, the tool result says so.
   reports the silence ("no update from the agent for 12m"). Separate from
   inactivity, a prompt hits a 2h hard limit even if the agent is still active.
   The tool tears down the agent after either timeout.
+- A provider turn parked on a bridged Pi action runs on its own 30-minute clock
+  instead of the inactivity one: Vibe is blocked on Pi — which may be waiting on
+  your approval — so its silence there is expected. The same holds while a
+  permission dialog is open. Either way the prompt's 2h ceiling still applies,
+  and an expired parked deadline fails the action with an error and closes the
+  worker rather than holding an agent nobody can resume.
+- A warm worker nothing has prompted for 15 minutes is closed, so leaving
+  `/model` on Vibe for hours does not hold a 160-280 MB agent. Set
+  `PI_VIBE_ACP_IDLE_REAP_MS` to change the window; `0` keeps it open.
 - A cold start costs seconds before the first token: `vibe-acp` boots, creates a
   session, and applies model/thinking options. Measured on Vibe 3.1.5 that was
   ~6.5s for a tool call and ~3s for the provider's first turn in a workspace.
@@ -299,7 +310,9 @@ boundaries. Off unless set. This is what to attach to a bug report about a turn
 that felt stalled — the status bar is overwritten by the next update and the
 agent's frames are gone once consumed.
 
-`PI_VIBE_ACP_NO_PREWARM=1` disables the warm-agent handshake described next.
+`PI_VIBE_ACP_NO_PREWARM=1` disables the warm-agent handshake described next, and
+`PI_VIBE_ACP_IDLE_REAP_MS` sets how long a warm worker may sit unprompted before
+it is closed (default 900000; `0` never reaps).
 
 ### Warm start
 
@@ -309,7 +322,8 @@ background: spawn, `initialize`, `session/new`, and the first config write cost
 idle time before your first prompt moves it off the turn. When a prompt arrives
 immediately — `pi -p`, a script — total time is unchanged, because the same work
 just happens concurrently and the turn waits for it. Switching to another
-provider closes the warm agent, which costs 160-280 MB while open.
+provider closes the warm agent, which costs 160-280 MB while open — and so does
+leaving it unprompted for fifteen minutes with Vibe still selected.
 
 The offline suite drives a scripted ACP agent that can misbehave on purpose
 (unparsable frames, a dying process, a hung prompt, an unadvertised client

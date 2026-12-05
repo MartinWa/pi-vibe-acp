@@ -12,6 +12,23 @@
   spawned with: an omitted `env` means `process.env`, and the client name is the
   one `initialize` announced.
 
+- Close a warm worker that nothing prompts. Staying on a `vibe/*` model used to
+  hold an agent (160-280 MB) for the life of the Pi session; a worker idle for
+  fifteen minutes is now reaped through the same disposal path as `/vibe reset`,
+  restoring the model and thinking level it changed. `PI_VIBE_ACP_IDLE_REAP_MS`
+  tunes the window (`0` disables it).
+
+- Give a bridged action parked on Pi its own deadline instead of stretching the
+  prompt's inactivity window to two hours. Vibe waiting on Pi — or on an
+  approval dialog — is not a silent agent, so that clock is paused and a
+  30-minute parked deadline takes over; an expired one fails the action and
+  closes the worker. The prompt's 2h hard ceiling is unchanged.
+
+- Serialize worker disposal with the next open in the same workspace. A reap or
+  a parked deadline removes the session before its teardown has restored
+  `~/.vibe/config.toml`, so a prompt arriving in that window could snapshot (and
+  later restore) the value the closing worker was still putting back.
+
 - Keep each step's reasoning above its own text on multi-step provider turns.
   When Vibe reasons again after narrating a step, the open text block now closes
   before the next thinking block starts, so later text lands in its own block

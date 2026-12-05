@@ -72,6 +72,11 @@ export interface VibeProviderTurnOptions {
   onIdle?: (silentMs: number) => void;
   /** How long a silence lasts before `onIdle` fires. Defaults to 10s. */
   idleReportMs?: number;
+  /**
+   * How long a parked action may wait on Pi before it is failed and the worker
+   * dropped. Defaults to `PARKED_CALL_TIMEOUT_MS`; 0 disables the deadline.
+   */
+  parkedCallMs?: number;
 }
 
 export interface VibeProviderTurnResult {
@@ -148,6 +153,14 @@ interface WarmSession {
   lastUpdateAt: number;
   /** What it was last doing, for the same reason. */
   lastStage?: string;
+  /** Reaper that closes a worker nothing is going to prompt. */
+  idleReap?: NodeJS.Timeout;
+  /** Deadline for parked calls waiting on Pi, separate from the prompt's clock. */
+  parkedTimer?: NodeJS.Timeout;
+  /** This turn's parked deadline, so the deadline follows the caller's setting. */
+  parkedCallMs?: number;
+  /** Resumes the prompt's own inactivity deadline once Pi has answered. */
+  resumePromptInactivity?: () => void;
 }
 
 type SettledPrompt =
@@ -173,10 +186,26 @@ const DEFAULT_PROVIDER_TIMEOUT_MS = 900_000;
 const LAUNCH_ENV_NAMES = ["PATH", "HOME", "XDG_CONFIG_HOME", "VIBE_HOME"] as const;
 
 /**
- * Deadline for a turn that delegates actions to Pi. A write or command may wait
- * on a human approval, so the ordinary turn deadline would fire mid-thought.
+ * Hard ceiling for a turn that delegates actions to Pi. Approvals and commands
+ * make a single step arbitrarily long, so the inactivity deadline alone would
+ * fire mid-thought; this bounds the whole prompt instead, whatever it is doing.
  */
-const BRIDGED_PROMPT_TIMEOUT_MS = 2 * 60 * 60 * 1_000;
+const BRIDGED_PROMPT_MAX_MS = 2 * 60 * 60 * 1_000;
+/**
+ * Deadline for an action parked on Pi.
+ *
+ * It is deliberately not the prompt's inactivity deadline: Vibe is not silent,
+ * it is blocked on us, and the wait may include a human approval. When it
+ * expires the action fails and the worker is dropped rather than held forever,
+ * so a lost Pi continuation cannot pin an agent process indefinitely.
+ */
+const PARKED_CALL_TIMEOUT_MS = 30 * 60_000;
+/**
+ * How long a warm worker is kept with nothing to do. It costs 160-280 MB while
+ * open, and `/model` can stay on Vibe for hours, so a worker that has not been
+ * prompted for this long is closed through the ordinary disposal path.
+ */
+const DEFAULT_IDLE_REAP_MS = 15 * 60_000;
 
 /** How a turn ended: an answer, or actions handed to Pi. */
 type TurnBoundary =
@@ -204,6 +233,24 @@ export class VibeSessionPool {
   private readonly queues = new Map<string, Promise<unknown>>();
   /** Agents being opened ahead of a turn, so a request for the same cwd waits. */
   private readonly prewarming = new Map<string, { abort: AbortController; task: Promise<void> }>();
+  /**
+   * Teardowns in flight, keyed by workspace.
+   *
+   * Disposal restores the model and thinking level this worker changed, and that
+   * write goes to the user's `~/.vibe/config.toml` — one file shared by every
+   * worker in that workspace. A new worker opened mid-restore reads the value the
+   * old one is still putting back, so it would snapshot (and later restore) the
+   * wrong default. Opening therefore waits for the teardown it would race, which
+   * matters most for the background ones: an idle reap or a parked deadline
+   * removes the session from the pool while the agent is still closing.
+   */
+  private readonly teardowns = new Map<string, Promise<void>>();
+  /** How long a resident worker may sit idle before it is closed. 0 disables. */
+  private readonly idleReapMs: number;
+
+  constructor(options: { idleReapMs?: number } = {}) {
+    this.idleReapMs = options.idleReapMs ?? DEFAULT_IDLE_REAP_MS;
+  }
 
   getStatus(cwd: string): WarmSessionInfo | undefined {
     const session = this.sessions.get(cwd);
@@ -227,8 +274,78 @@ export class VibeSessionPool {
     for (const entry of warming) entry?.abort.abort();
     await Promise.all([
       ...warming.map((entry) => entry?.task),
-      ...sessions.map((session) => session && disposeSession(session)),
+      ...sessions.map((session) => session && this.teardown(session.cwd, session)),
     ]);
+    // Background teardowns are not in `sessions` any more, but they still own the
+    // persisted settings this workspace shares.
+    await this.awaitTeardowns(cwd);
+  }
+
+  /**
+   * Dispose a worker, chained behind any teardown already running for its
+   * workspace so two workers never restore the same config file at once.
+   */
+  private teardown(cwd: string, session: WarmSession): Promise<void> {
+    const previous = this.teardowns.get(cwd) ?? Promise.resolve();
+    const task = previous
+      .catch(() => undefined)
+      .then(() => disposeSession(session))
+      .catch(() => undefined);
+    this.teardowns.set(cwd, task);
+    void task.then(() => {
+      if (this.teardowns.get(cwd) === task) this.teardowns.delete(cwd);
+    });
+    return task;
+  }
+
+  /** Wait for teardowns still finishing: they restore the settings an open reads. */
+  private async awaitTeardowns(cwd?: string): Promise<void> {
+    const pending = cwd === undefined
+      ? [...this.teardowns.values()]
+      : [this.teardowns.get(cwd)].filter((task): task is Promise<void> => task !== undefined);
+    await Promise.all(pending.map((task) => task.catch(() => undefined)));
+  }
+
+  /**
+   * Keep a reaper armed for a worker that is resident in the pool.
+   *
+   * Without it, a session that is never switched away from stays open for the
+   * life of the Pi session, holding 160-280 MB nothing is going to prompt. The
+   * check runs on an interval rather than on a single "now I am idle" edge, so a
+   * worker that becomes idle in the middle of a turn's life is still caught; a
+   * check that finds work in flight re-arms instead of reaping.
+   */
+  private armIdleReap(cwd: string, session: WarmSession): void {
+    clearIdleReap(session);
+    if (this.idleReapMs <= 0) return;
+    session.idleReap = setTimeout(() => {
+      session.idleReap = undefined;
+      // Reset, or replaced by another session for this workspace.
+      if (this.sessions.get(cwd) !== session) return;
+      if (this.ownsWork(cwd, session)) {
+        this.armIdleReap(cwd, session);
+        return;
+      }
+      debugLog("session.idle-reap", { cwd, sessionId: session.sessionId, idleMs: this.idleReapMs });
+      void this.dropSession(cwd, session);
+    }, this.idleReapMs);
+    session.idleReap.unref?.();
+  }
+
+  /**
+   * Whether something still owns this worker.
+   *
+   * A parked turn counts: its prompt is waiting on Pi, and closing the agent
+   * would drop the request Pi is about to answer. So does a queued turn or an
+   * open handshake.
+   */
+  private ownsWork(cwd: string, session: WarmSession): boolean {
+    return (
+      session.pending !== undefined ||
+      session.active !== undefined ||
+      this.queues.has(cwd) ||
+      this.prewarming.has(cwd)
+    );
   }
 
   /**
@@ -275,6 +392,10 @@ export class VibeSessionPool {
   private async prewarmNow(options: VibeProviderTurnOptions, signal: AbortSignal): Promise<void> {
     if (signal.aborted) return;
     assertDirectory(options.cwd);
+    // A worker closing in the background is still putting the persisted model
+    // back; reading it now would snapshot the value it is replacing.
+    await this.awaitTeardowns(options.cwd);
+    if (signal.aborted) return;
     // Nothing is using it and it was launched differently: it can never serve
     // this workspace's turns, so replace it instead of warming beside it.
     const stale = this.sessions.get(options.cwd);
@@ -296,6 +417,7 @@ export class VibeSessionPool {
       return;
     }
     this.sessions.set(options.cwd, session);
+    this.armIdleReap(options.cwd, session);
   }
 
   async runTurn(options: VibeProviderTurnOptions): Promise<VibeProviderTurnResult> {
@@ -330,6 +452,10 @@ export class VibeSessionPool {
 
   private async runTurnNow(options: VibeProviderTurnOptions): Promise<VibeProviderTurnResult> {
     assertDirectory(options.cwd);
+    if (options.signal?.aborted) throw new AcpAbortError("prompt");
+    // Same reason as prewarm: a replacement worker must read the settings the
+    // previous one has finished restoring, not the ones it is mid-way through.
+    await this.awaitTeardowns(options.cwd);
     if (options.signal?.aborted) throw new AcpAbortError("prompt");
 
     const systemPrompt = options.systemPrompt?.trim() ?? "";
@@ -396,11 +522,11 @@ export class VibeSessionPool {
             bridgeChanged: current.bridgeKey !== bridgeKey,
             launchChanged: current.launchKey !== launchKey,
           });
-          this.sessions.delete(options.cwd);
-          await disposeSession(current);
+          await this.dropSession(options.cwd, current);
         }
         session = await this.createSession(options, bridgeKey);
         this.sessions.set(options.cwd, session);
+        this.armIdleReap(options.cwd, session);
         promptText = renderColdPrompt(systemPrompt, options.messages);
       }
     }
@@ -464,15 +590,30 @@ export class VibeSessionPool {
         if (!request?.sessionId || request.sessionId !== session.sessionId || options.signal?.aborted) {
           return { outcome: "cancelled" };
         }
-        return decidePermission(
-          request,
-          options.permission,
-          options.permission === "approve" ? undefined : options.confirm,
-          (id) => toolTitles.get(id),
-          options.signal,
-        );
+        const confirm = options.permission === "approve" ? undefined : options.confirm;
+        // A dialog waits on a person, not on the agent. Judging that wait by the
+        // prompt's activity clock would time out a turn whose approval is still
+        // on screen; the prompt's hard ceiling still bounds it.
+        const resume = confirm
+          ? session.client.pausePromptInactivity(session.sessionId)
+          : undefined;
+        try {
+          return await decidePermission(
+            request,
+            options.permission,
+            confirm,
+            (id) => toolTitles.get(id),
+            options.signal,
+          );
+        } finally {
+          resume?.();
+        }
       },
     };
+
+    // How long this turn's parked waits may last; a park can arrive from the
+    // moment the prompt is sent, so record it before anything is awaited.
+    session.parkedCallMs = options.parkedCallMs;
 
     try {
       if (promptText !== undefined) {
@@ -503,6 +644,11 @@ export class VibeSessionPool {
       for (const { call, result } of deliveries) {
         session.parks.delete(call.id);
         settleClientResult({ call, result, terminals: session.terminals });
+      }
+      // Every action Pi owed has been answered, so the agent is working again and
+      // its own inactivity deadline — not the parked deadline — applies.
+      if (session.parks.size === 0 && session.parkQueue.length === 0) {
+        this.releaseParkedCalls(session);
       }
 
       if (promptText !== undefined) {
@@ -589,6 +735,10 @@ export class VibeSessionPool {
       });
     } finally {
       session.active = undefined;
+      // A resident worker always has a reaper; a session that is still parked
+      // keeps one that finds work in flight and re-arms itself, and a session
+      // dropped by the catch no longer belongs to the pool.
+      if (this.sessions.get(options.cwd) === session) this.armIdleReap(options.cwd, session);
     }
   }
 
@@ -607,15 +757,16 @@ export class VibeSessionPool {
   ): void {
     const abort = new AbortController();
     const bridging = session.bridgeKey !== "";
-    // A delegated action is approved by a human, so the ordinary turn deadline
-    // would expire mid-thought. Liveness is still bounded: an abort or a dropped
-    // session kills the agent process.
-    const timeoutMs =
-      options.timeoutMs ?? (bridging ? BRIDGED_PROMPT_TIMEOUT_MS : DEFAULT_PROVIDER_TIMEOUT_MS);
+    // The inactivity deadline applies to every prompt: an agent that goes quiet
+    // is stuck whether or not it can delegate. A bridged turn is not unbounded —
+    // the parked wait has its own deadline, and this ceiling still caps the whole
+    // prompt whatever it is doing.
+    const timeoutMs = options.timeoutMs ?? DEFAULT_PROVIDER_TIMEOUT_MS;
+    const maxTimeoutMs = bridging ? BRIDGED_PROMPT_MAX_MS : undefined;
     session.pending = {
       abort,
       settled: session.client
-        .prompt(session.sessionId, promptText, { signal: abort.signal, timeoutMs })
+        .prompt(session.sessionId, promptText, { signal: abort.signal, timeoutMs, maxTimeoutMs })
         .then(
           (result) => ({ ok: true as const, result }),
           (error: unknown) => ({ ok: false as const, error }),
@@ -720,6 +871,66 @@ export class VibeSessionPool {
   }
 
   /**
+   * Start the parked-session deadline and stop judging the wait as agent silence.
+   *
+   * Vibe asked Pi to act and is blocked on the answer, which may sit behind a
+   * human approval or a slow command. The prompt's inactivity clock reads that as
+   * a hung agent and kills a turn that is behaving exactly as designed, so it is
+   * paused here and replaced by this deadline — which is the wait that lights
+   * this clock, not the agent's work. The prompt's hard ceiling stays armed.
+   */
+  private holdForParkedCalls(session: WarmSession): void {
+    if (session.parkedTimer) return;
+    const limit = session.parkedCallMs ?? PARKED_CALL_TIMEOUT_MS;
+    if (limit <= 0) return;
+    session.resumePromptInactivity ??= session.client.pausePromptInactivity(session.sessionId);
+    session.parkedTimer = setTimeout(() => {
+      session.parkedTimer = undefined;
+      void this.expireParkedCalls(session, limit);
+    }, limit);
+    session.parkedTimer.unref?.();
+    debugLog("park.hold", { sessionId: session.sessionId, ms: limit });
+  }
+
+  /** Resume the prompt's own clock once Pi has answered every parked call. */
+  private releaseParkedCalls(session: WarmSession): void {
+    if (session.parkedTimer) {
+      clearTimeout(session.parkedTimer);
+      session.parkedTimer = undefined;
+    }
+    const resume = session.resumePromptInactivity;
+    session.resumePromptInactivity = undefined;
+    if (!resume) return;
+    debugLog("park.release", { sessionId: session.sessionId });
+    resume();
+  }
+
+  /**
+   * The parked deadline expired: Pi never reported on the actions it owns.
+   *
+   * Failing the requests answers the waiting agent instead of leaving it blocked,
+   * and the worker is dropped because the suspended turn can no longer be
+   * resumed: its results are gone, so every later turn rebuilds from the
+   * transcript anyway. Holding the agent would only pin a process nobody can use.
+   */
+  private async expireParkedCalls(session: WarmSession, limitMs: number): Promise<void> {
+    if (this.sessions.get(session.cwd) !== session) return;
+    const orphaned = takeParks(session);
+    for (const park of orphaned) {
+      park.deferred.fail(
+        `Pi did not report a result for this action within ${formatLimit(limitMs)}`,
+      );
+    }
+    debugLog("park.expired", {
+      cwd: session.cwd,
+      sessionId: session.sessionId,
+      parks: orphaned.length,
+      ms: limitMs,
+    });
+    await this.dropSession(session.cwd, session);
+  }
+
+  /**
    * Cancel a turn whose tool results never arrived, then drop the session.
    *
    * The rebuild below would dispose this session anyway: a parked turn never
@@ -732,11 +943,9 @@ export class VibeSessionPool {
     const pending = session.pending;
     session.pending = undefined;
     pending?.abort.abort();
-    for (const park of [...session.parks.values(), ...session.parkQueue]) {
+    for (const park of takeParks(session)) {
       park.deferred.fail("Pi did not report a result for this action");
     }
-    session.parks.clear();
-    session.parkQueue.length = 0;
     await this.dropSession(cwd, session);
   }
 
@@ -801,6 +1010,9 @@ export class VibeSessionPool {
         // Park it: the turning point of this whole design. Vibe waits, this Pi
         // turn ends with a real tool call, and the result arrives on a later one.
         session.parkQueue.push(decision.call);
+        // The wait starts now, not when the batch is handed to Pi: from this
+        // moment the agent is blocked on us, so its silence is not its own.
+        this.holdForParkedCalls(session);
         for (const wake of session.parkWaiters.splice(0)) wake();
         return "deferred";
       },
@@ -856,11 +1068,15 @@ export class VibeSessionPool {
     if (this.sessions.get(cwd) === session) {
       this.sessions.delete(cwd);
     }
-    await disposeSession(session);
+    await this.teardown(cwd, session);
   }
 }
 
 async function disposeSession(session: WarmSession): Promise<void> {
+  // Teardown owns every clock: a reaper that fires here would race the disposal
+  // it was meant to trigger, and the parked deadline has nothing left to fail.
+  clearIdleReap(session);
+  clearParkedDeadline(session);
   // Stop a turn still in flight first: closing under it would leave the agent
   // reporting a cancel it never acknowledged.
   session.pending?.abort.abort();
@@ -871,6 +1087,35 @@ async function disposeSession(session: WarmSession): Promise<void> {
     await session.client.closeSession(session.sessionId).catch(() => undefined);
   }
   await session.client.dispose().catch(() => undefined);
+}
+
+function clearIdleReap(session: WarmSession): void {
+  if (!session.idleReap) return;
+  clearTimeout(session.idleReap);
+  session.idleReap = undefined;
+}
+
+function clearParkedDeadline(session: WarmSession): void {
+  if (session.parkedTimer) {
+    clearTimeout(session.parkedTimer);
+    session.parkedTimer = undefined;
+  }
+  session.resumePromptInactivity = undefined;
+}
+
+/** Remove every action still waiting on Pi, so the caller can answer them. */
+function takeParks(session: WarmSession): ParkedCall[] {
+  const parks = [...session.parks.values(), ...session.parkQueue];
+  session.parks.clear();
+  session.parkQueue.length = 0;
+  return parks;
+}
+
+/** `120ms`, `45s`, `30m` — for a deadline the user has to reason about. */
+function formatLimit(ms: number): string {
+  if (ms < 1_000) return `${Math.round(ms)}ms`;
+  if (ms < 60_000) return `${Math.round(ms / 1_000)}s`;
+  return `${Math.round(ms / 60_000)}m`;
 }
 
 /**

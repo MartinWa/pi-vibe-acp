@@ -136,6 +136,10 @@ interface PendingRequest {
   cleanup?: () => void;
   activitySessionId?: string;
   resetTimer?: () => void;
+  /** Arms the inactivity deadline again, after `pausePromptInactivity`. */
+  armActivityTimer?: () => void;
+  /** Nesting depth of callers holding the inactivity deadline paused. */
+  activityPauses?: number;
 }
 
 interface RequestOptions {
@@ -340,6 +344,48 @@ export class AcpClient {
     await this.request<unknown>(AGENT_METHODS.closeSession, { sessionId }, { timeoutMs: 5_000 });
   }
 
+  /**
+   * Stop the inactivity deadline of the prompt in flight on `sessionId` and
+   * return a function that resumes it.
+   *
+   * An agent blocked on a client-tool request — or on the human answering one of
+   * its permission requests — is waiting on this client, not going quiet. Judging
+   * that wait by the prompt's activity clock kills a turn that is behaving
+   * exactly as designed, so the caller stops the clock for as long as it owns the
+   * wait. The hard ceiling stays armed throughout: whoever pauses the clock is
+   * still bounded, and the returned function re-arms the clock from scratch.
+   *
+   * Pauses nest, and resuming twice is a no-op.
+   */
+  pausePromptInactivity(sessionId: string): () => void {
+    for (const [id, pending] of this.pending) {
+      if (pending.activitySessionId !== sessionId) continue;
+      const arm = pending.armActivityTimer;
+      if (!arm) continue;
+
+      pending.activityPauses = (pending.activityPauses ?? 0) + 1;
+      if (pending.activityPauses === 1) {
+        if (pending.timer) clearTimeout(pending.timer);
+        pending.timer = undefined;
+        // Activity must not re-arm it behind the caller's back either.
+        pending.resetTimer = undefined;
+      }
+
+      let released = false;
+      return () => {
+        if (released) return;
+        released = true;
+        pending.activityPauses = Math.max(0, (pending.activityPauses ?? 0) - 1);
+        if (pending.activityPauses > 0) return;
+        // The prompt settled, or cancellation owns the timers now.
+        if (this.pending.get(id) !== pending || pending.abortGraceTimer) return;
+        pending.resetTimer = arm;
+        arm();
+      };
+    }
+    return () => undefined;
+  }
+
   /** Current stderr tail, for diagnostics after a failure. */
   getStderr(): string {
     return this.stderrTail;
@@ -387,6 +433,7 @@ export class AcpClient {
       if (timeoutMs > 0) {
         if (options.resetOnActivity) {
           pending.resetTimer = armTimer;
+          pending.armActivityTimer = armTimer;
           if (maxTimeoutMs > 0) {
             pending.maxTimer = setTimeout(() => {
               debugLog("acp.timeout.max", { method, timeoutMs: maxTimeoutMs });
@@ -679,6 +726,8 @@ export class AcpClient {
     pending.abortGraceTimer = undefined;
     pending.cleanup = undefined;
     pending.resetTimer = undefined;
+    pending.armActivityTimer = undefined;
+    pending.activityPauses = undefined;
   }
 
   private settleAll(error: Error): void {

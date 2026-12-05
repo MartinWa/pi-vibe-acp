@@ -30,7 +30,7 @@ import {
 } from "../extensions/lib/provider.js";
 import { modelFromDiscovery } from "../extensions/lib/provider-models.js";
 import { isClientMethodAdvertised, VibeSessionPool } from "../extensions/lib/provider-session.js";
-import { FAKE_AGENT } from "./helpers.js";
+import { delay, FAKE_AGENT, waitFor } from "./helpers.js";
 
 test("client methods are limited to capabilities negotiated at initialize", () => {
   assert.equal(isClientMethodAdvertised(CLIENT_METHODS.fsWriteTextFile, "write"), true);
@@ -455,6 +455,93 @@ test("Vibe's write and command become Pi tool calls, and Pi's results answer the
     // the final Pi message's context estimate.
     assert.equal(pool.getStatus(dir)?.cumulativeUsage?.inputTokens, 12);
     assert.equal(third.usage.input + third.usage.output, third.usage.totalTokens);
+  } finally {
+    await pool.reset();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("a parked action is not judged by the prompt's inactivity deadline", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "pi-vibe-bridge-parked-clock-"));
+  const pool = new VibeSessionPool();
+  const reportPath = join(dir, "report.json");
+  const spec = {
+    cwd: dir,
+    model: "fake-one",
+    permission: "approve" as const,
+    capabilities: { fs: { writeTextFile: true } },
+    command: process.execPath,
+    args: [FAKE_AGENT, "--behavior", "client-tools", "--report", reportPath],
+  };
+  const base = [systemMessage("Stay brief.", ["write"]), userMessage("do it")];
+  try {
+    const first = await pool.runTurn({
+      ...spec,
+      messages: base,
+      // Deliberately tight: the agent parks well inside this window, and the
+      // wait that follows is on Pi, so this clock must not decide its fate.
+      timeoutMs: 120,
+      parkedCallMs: 5_000,
+    });
+    assert.equal(first.stopReason, "tool_use");
+    const park = first.parks?.[0];
+    assert.ok(park, "the agent asked Pi to do nothing");
+
+    // Pi takes far longer than the prompt's 120ms inactivity window to answer.
+    await delay(400);
+
+    const resumed = await pool.runTurn({
+      ...spec,
+      messages: [...base, toolResult(park.id, "Wrote note.txt")],
+      timeoutMs: 5_000,
+      parkedCallMs: 5_000,
+    });
+    assert.equal(resumed.stopReason, "end_turn", "the parked wait was killed by the inactivity deadline");
+    assert.match(resumed.text, /write=ok/, "the resumed turn never saw Pi's result");
+  } finally {
+    await pool.reset();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("a parked action whose answer never arrives fails on its own deadline and drops the worker", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "pi-vibe-bridge-parked-deadline-"));
+  const pool = new VibeSessionPool();
+  const reportPath = join(dir, "report.json");
+  const spec = {
+    cwd: dir,
+    model: "fake-one",
+    permission: "approve" as const,
+    capabilities: { fs: { writeTextFile: true } },
+    command: process.execPath,
+    args: [FAKE_AGENT, "--behavior", "client-tools", "--report", reportPath],
+  };
+  try {
+    const first = await pool.runTurn({
+      ...spec,
+      messages: [systemMessage("Stay brief.", ["write"]), userMessage("do it")],
+      // The parked deadline is the only clock short enough to fire here: the
+      // prompt's inactivity deadline is a hundred times longer. It outlives the
+      // 120ms batch window, so the park reaches Pi before it expires.
+      timeoutMs: 30_000,
+      parkedCallMs: 250,
+    });
+    assert.equal(first.stopReason, "tool_use");
+    assert.ok(first.parks?.[0], "the agent asked Pi to do nothing");
+
+    await waitFor(() => pool.getStatus(dir) === undefined, "the abandoned worker to be dropped");
+
+    // The agent is answered rather than left blocked on a request nobody owns.
+    await waitFor(() => {
+      try {
+        return JSON.parse(readFileSync(reportPath, "utf8")).clientToolResults.length > 0;
+      } catch {
+        return false;
+      }
+    }, "the agent to record the failed action");
+    const report = JSON.parse(readFileSync(reportPath, "utf8"));
+    assert.match(report.clientToolResults[0].error?.message ?? "", /did not report a result/);
+    assert.equal(report.clientToolResults[0].error?.code, -32603);
   } finally {
     await pool.reset();
     rmSync(dir, { recursive: true, force: true });

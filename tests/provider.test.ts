@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, readFileSync, rmSync, symlinkSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -1355,6 +1355,280 @@ test("silence is measured from the prompt, not from when the agent was opened", 
       reports[0]! < idleGapMs,
       `the report counted time before the prompt (${reports[0]}ms >= ${idleGapMs}ms gap), not this turn's silence`,
     );
+  } finally {
+    await pool.reset();
+  }
+}));
+
+function toolResultMessage(toolCallId: string, text: string): Message {
+  return {
+    role: "toolResult",
+    toolCallId,
+    toolName: "tool",
+    content: [{ type: "text", text }],
+    isError: false,
+    timestamp: Date.now(),
+  };
+}
+
+test("an idle warm session is reaped and restores the persisted model", withTempDir(async (dir) => {
+  const spawnLog = join(dir, "spawns.log");
+  const reportPath = join(dir, "report.json");
+  const pool = new VibeSessionPool({ idleReapMs: 120 });
+  const provider = createVibeProvider({
+    pool,
+    getCwd: () => dir,
+    getSettings: () => ({ permission: "deny" }),
+    args: [FAKE_AGENT, "--behavior", "provider-multi", "--report", reportPath, "--spawn-log", spawnLog],
+  });
+
+  try {
+    await provider.auth.apiKey!.resolve({
+      ctx: authCtx({ VIBE_ACP_BIN: process.execPath }),
+      signal: new AbortController().signal,
+    });
+
+    // fake-one is the agent's persisted model; ask for fake-two so closing the
+    // worker has a persisted setting to put back.
+    const other = modelFromDiscovery({ id: "fake-two", name: "Fake two", thinkingLevels: ["off", "low", "high"] });
+    const events = await collectEvents(
+      provider.streamSimple!(other, transcript([userMessage("Switch models")])),
+    );
+    assert.equal(events.at(-1)?.type, "done");
+    assert.ok(pool.getStatus(dir), "the turn left no warm session to reap");
+
+    // Vibe stays selected, but nothing prompted the worker: it is 160-280 MB of
+    // nothing, so the pool closes it through the ordinary disposal path.
+    await waitFor(() => pool.getStatus(dir) === undefined, "the idle warm session to be reaped");
+    await waitFor(() => {
+      try {
+        return JSON.parse(readFileSync(reportPath, "utf8")).configOptions.length === 2;
+      } catch {
+        return false;
+      }
+    }, "the reaped session to restore the persisted model");
+
+    const report = JSON.parse(readFileSync(reportPath, "utf8"));
+    assert.deepEqual(report.configOptions, [
+      { configId: "model", value: "fake-two" },
+      { configId: "model", value: "fake-one" },
+    ]);
+    assert.equal(report.closeSession, true, "the reaped session was not closed");
+
+    // The next turn pays a fresh handshake: reaping disposed the old worker
+    // rather than only forgetting it.
+    const again = await collectEvents(
+      provider.streamSimple!(fakeModel("fake-two"), transcript([userMessage("Second question")])),
+    );
+    assert.equal(again.at(-1)?.type, "done");
+    assert.equal(spawnCount(spawnLog), 2, "the reaped worker was reused");
+  } finally {
+    await pool.reset();
+  }
+}));
+
+test("a worker with a turn in flight is not reaped, and is reaped once it is idle", withTempDir(async (dir) => {
+  const pool = new VibeSessionPool({ idleReapMs: 80 });
+  try {
+    // Six updates 80ms apart: the turn is provably alive across several idle
+    // windows, so a reaper that reaped on the timer alone would kill it.
+    const result = await pool.runTurn({
+      cwd: dir,
+      messages: [systemMessage("Stay brief."), userMessage("Keep going")],
+      model: "fake-one",
+      permission: "deny",
+      command: process.execPath,
+      args: [FAKE_AGENT, "--behavior", "keepalive-updates", "--report", join(dir, "report.json")],
+      timeoutMs: 3_000,
+    });
+
+    assert.equal(result.stopReason, "end_turn");
+    assert.equal(result.cancelled, false);
+    assert.ok(pool.getStatus(dir), "the turn's own session did not survive it");
+
+    // Same pool, same configuration: now that the turn is over, the reaper acts.
+    await waitFor(() => pool.getStatus(dir) === undefined, "the idle worker to be reaped");
+  } finally {
+    await pool.reset();
+  }
+}));
+
+test("a parked turn is not reaped while Pi still owes it an action", withTempDir(async (dir) => {
+  const pool = new VibeSessionPool({ idleReapMs: 80 });
+  const reportPath = join(dir, "report.json");
+  const spec = {
+    cwd: dir,
+    model: "fake-one",
+    permission: "approve" as const,
+    capabilities: { fs: { writeTextFile: true } },
+    command: process.execPath,
+    args: [FAKE_AGENT, "--behavior", "client-tools", "--report", reportPath],
+    timeoutMs: 5_000,
+  };
+  try {
+    const first = await pool.runTurn({
+      ...spec,
+      messages: [systemMessage("Stay brief."), userMessage("do it")],
+    });
+    assert.equal(first.stopReason, "tool_use");
+    const park = first.parks?.[0];
+    assert.ok(park, "the agent asked Pi to do nothing");
+
+    // Several idle windows pass while Vibe is suspended on Pi's answer: the
+    // worker is not idle, it is holding a request Pi has not answered yet.
+    await delay(300);
+    assert.ok(pool.getStatus(dir), "the parked worker was reaped while Pi still owed it an action");
+
+    // Pi answers, the same turn resumes, and only then does the idle clock apply.
+    const resumed = await pool.runTurn({
+      ...spec,
+      messages: [
+        systemMessage("Stay brief."),
+        userMessage("do it"),
+        toolResultMessage(park.id, "Wrote note.txt"),
+      ],
+    });
+    assert.equal(resumed.stopReason, "end_turn");
+    assert.match(resumed.text, /write=ok/, "the resumed turn never saw Pi's result");
+    await waitFor(() => pool.getStatus(dir) === undefined, "the worker to be reaped once idle");
+  } finally {
+    await pool.reset();
+  }
+}));
+
+test("a reaped worker finishes restoring its settings before a new turn opens one", withTempDir(async (dir) => {
+  const spawnLog = join(dir, "spawns.log");
+  const gate = join(dir, "config-gate");
+  const pool = new VibeSessionPool({ idleReapMs: 60 });
+  const provider = createVibeProvider({
+    pool,
+    getCwd: () => dir,
+    getSettings: () => ({ permission: "deny" }),
+    args: [
+      FAKE_AGENT,
+      "--behavior",
+      "provider-multi",
+      "--report",
+      join(dir, "report.json"),
+      "--spawn-log",
+      spawnLog,
+      // Hold the write that puts the persisted model back, so the window between
+      // "worker released" and "settings restored" is one the test controls.
+      "--config-gate",
+      gate,
+      "--config-gate-value",
+      "fake-one",
+    ],
+  });
+
+  try {
+    await provider.auth.apiKey!.resolve({
+      ctx: authCtx({ VIBE_ACP_BIN: process.execPath }),
+      signal: new AbortController().signal,
+    });
+
+    const other = modelFromDiscovery({ id: "fake-two", name: "Fake two", thinkingLevels: ["off", "low", "high"] });
+    const events = await collectEvents(
+      provider.streamSimple!(other, transcript([userMessage("Switch models")])),
+    );
+    assert.equal(events.at(-1)?.type, "done");
+
+    // The reaper released the workspace and is now restoring the model the
+    // worker changed. A prompt arriving here must not open a second worker while
+    // the config file still names what the first one is putting back.
+    await waitFor(() => existsSync(`${gate}.requested`), "the reaped worker's settings restore to start");
+    assert.equal(pool.getStatus(dir), undefined, "the reaper left the worker resident");
+
+    const pending = collectEvents(
+      provider.streamSimple!(fakeModel("fake-two"), transcript([userMessage("Second question")])),
+    );
+    await delay(200);
+    assert.equal(spawnCount(spawnLog), 1, "a new agent opened while the old one was restoring settings");
+
+    writeFileSync(gate, "");
+    const again = await pending;
+    assert.equal(again.at(-1)?.type, "done");
+    assert.equal(spawnCount(spawnLog), 2, "the turn never opened a worker of its own");
+  } finally {
+    await pool.reset();
+  }
+}));
+
+test("a prewarm also waits for a reaped worker's settings to be restored", withTempDir(async (dir) => {
+  const spawnLog = join(dir, "spawns.log");
+  const gate = join(dir, "config-gate");
+  const pool = new VibeSessionPool({ idleReapMs: 60 });
+  const spec = {
+    cwd: dir,
+    model: "fake-one",
+    permission: "deny" as const,
+    command: process.execPath,
+    args: [
+      FAKE_AGENT,
+      "--behavior",
+      "provider-multi",
+      "--report",
+      join(dir, "report.json"),
+      "--spawn-log",
+      spawnLog,
+      "--config-gate",
+      gate,
+      "--config-gate-value",
+      "fake-one",
+    ],
+  };
+
+  try {
+    // A turn that switches the persisted model, so closing the worker has
+    // something to restore.
+    const poolStatus = await pool.runTurn({
+      ...spec,
+      messages: [systemMessage("Stay brief."), userMessage("Switch models")],
+      model: "fake-two",
+    });
+    assert.equal(poolStatus.stopReason, "end_turn");
+    await waitFor(() => existsSync(`${gate}.requested`), "the reaped worker's settings restore to start");
+
+    // Warming while the restore is still open must not read the value it is
+    // replacing.
+    const warming = pool.prewarm({ ...spec, messages: [] });
+    await delay(200);
+    assert.equal(spawnCount(spawnLog), 1, "prewarm opened a second agent mid-restore");
+
+    writeFileSync(gate, "");
+    await warming;
+    assert.equal(spawnCount(spawnLog), 2, "prewarm never opened its own agent");
+    assert.ok(pool.getStatus(dir), "prewarm left nothing warm");
+  } finally {
+    await pool.reset();
+  }
+}));
+
+test("an approval dialog is not judged by the prompt's inactivity deadline", withTempDir(async (dir) => {
+  const pool = new VibeSessionPool();
+  let asked = 0;
+  try {
+    const result = await pool.runTurn({
+      cwd: dir,
+      messages: [systemMessage("Stay brief."), userMessage("Do it")],
+      model: "fake-one",
+      permission: "ask",
+      command: process.execPath,
+      args: [FAKE_AGENT, "--behavior", "normal", "--report", join(dir, "report.json")],
+      // The dialog outlives the inactivity window: waiting on a person is not
+      // the agent going quiet, and the prompt's hard ceiling still bounds it.
+      timeoutMs: 120,
+      abortGraceMs: 50,
+      confirm: async () => {
+        asked += 1;
+        await delay(250);
+        return true;
+      },
+    });
+
+    assert.equal(asked, 1, "the dialog was never opened");
+    assert.equal(result.stopReason, "end_turn");
+    assert.equal(result.cancelled, false);
   } finally {
     await pool.reset();
   }

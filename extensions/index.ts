@@ -84,7 +84,7 @@ type VibeParams = {
 };
 
 export default function (pi: ExtensionAPI) {
-  const pool = new VibeSessionPool();
+  const pool = new VibeSessionPool({ idleReapMs: readIdleReapMs() });
   const providerSettings: VibeProviderRuntimeSettings = {};
   let activeCwd = process.cwd();
   let activeUi: ExtensionUIContext | undefined;
@@ -461,6 +461,17 @@ function resolveCwd(requested: string | undefined, fallback: string): string {
   // Built-in tools accept a leading @; custom tools must strip it themselves.
   const cleaned = raw.startsWith("@") ? raw.slice(1) : raw;
   return resolve(fallback, cleaned);
+}
+
+/**
+ * `PI_VIBE_ACP_IDLE_REAP_MS` tunes how long a warm worker may sit unprompted.
+ * `0` keeps it open, for measuring the cost of a cold start.
+ */
+function readIdleReapMs(): number | undefined {
+  const raw = process.env.PI_VIBE_ACP_IDLE_REAP_MS?.trim();
+  if (!raw) return undefined;
+  const parsed = Number(raw);
+  return Number.isFinite(parsed) && parsed >= 0 ? parsed : undefined;
 }
 
 function clampSeconds(seconds: number | undefined): number {
