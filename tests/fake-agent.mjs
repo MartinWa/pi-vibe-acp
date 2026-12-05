@@ -396,6 +396,49 @@ function handlePrompt(message) {
     return;
   }
 
+  if (behavior === "keepalive-updates" || behavior === "keepalive-sessionless") {
+    let count = 0;
+    const iv = setInterval(() => {
+      count += 1;
+      if (behavior === "keepalive-sessionless") {
+        send({ jsonrpc: "2.0", id: 3000 + count, method: "unrelated/ping", params: {} });
+      } else {
+        update(sessionId, {
+          sessionUpdate: "agent_message_chunk",
+          content: { type: "text", text: "." },
+        });
+      }
+      if (count >= 6) {
+        clearInterval(iv);
+        respond(message.id, {
+          stopReason: "end_turn",
+          usage: { inputTokens: 10, outputTokens: 6, totalTokens: 16 },
+        });
+      }
+    }, 80);
+    return;
+  }
+
+  if (behavior === "keepalive-abort") {
+    pendingPromptId = message.id;
+    pendingPromptSession = sessionId;
+    const iv = setInterval(() => {
+      update(sessionId, {
+        sessionUpdate: "agent_message_chunk",
+        content: { type: "text", text: "." },
+      });
+    }, 40);
+    setTimeout(() => clearInterval(iv), 500);
+    return;
+  }
+
+  if (behavior === "keepalive-permission") {
+    pendingPromptId = message.id;
+    pendingPromptSession = sessionId;
+    setTimeout(() => requestPermission(sessionId, message.id), 120);
+    return;
+  }
+
   if (behavior === "garbage") {
     process.stdout.write("this is not json\n");
     send({ jsonrpc: "2.0", id: 4242, result: { ignored: true } });
@@ -577,7 +620,7 @@ function handle(message) {
     case "session/cancel":
       report.cancelReceived = true;
       // A wedged agent that ignores cancellation; the client must not hang on it.
-      if (behavior === "ignore-cancel") return;
+      if (behavior === "ignore-cancel" || behavior === "keepalive-abort") return;
       if (slowTimer) {
         clearTimeout(slowTimer);
         slowTimer = null;

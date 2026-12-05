@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+- Reset `session/prompt`'s inactivity timeout on updates and supported requests
+  for the same session. A separate 2h hard limit stops prompts even if the
+  agent stays active and reports that limit separately from inactivity.
+
 - Keep provider cache reads in `/vibe`'s model-call totals, separate from Pi's
   context occupancy. Added regression coverage for turn-wide usage that fits
   inside the occupancy but cannot be attributed to one model call.

@@ -66,7 +66,7 @@ const vibeParameters = Type.Object({
   ),
   timeoutSeconds: Type.Optional(
     Type.Number({
-      description: `Turn timeout in seconds (5-3600, default ${DEFAULT_TIMEOUT_SECONDS}).`,
+      description: `Inactivity timeout in seconds (5-3600, default ${DEFAULT_TIMEOUT_SECONDS}); resets on agent activity up to a 2h hard cap.`,
       minimum: 5,
       maximum: 3600,
     }),

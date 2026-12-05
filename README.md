@@ -115,7 +115,7 @@ Pi's conversation.
 | `mode` | Vibe's config | Vibe approval policy for the session: `ask`, `accept-edits`, `smart-approve`, `auto-approve`. |
 | `model` | Vibe's config | Vibe model alias, e.g. `mistral-large-4-0`. |
 | `thinking` | Vibe's config | `off`, `low`, `medium`, `high`, `xhigh`, `max`. |
-| `timeoutSeconds` | `900` | Turn budget, 5–3600. |
+| `timeoutSeconds` | `900` | Inactivity timeout in seconds, 5–3600 (resets on agent activity, 2h hard cap). |
 
 The pending call reports what Vibe is doing — `starting vibe-acp`, `thinking`,
 `running tools`, `replying`, and `silent 12s` when the agent has gone quiet. The
@@ -239,9 +239,10 @@ Vibe kept a different model or mode, the tool result says so.
 
 - Replies are capped at 60k characters for the model-facing content; the tail
   is dropped and `details.truncated` is set.
-- A turn that exceeds `timeoutSeconds` fails with a message naming the silence
-  ("no update from the agent for 12m") rather than implying the model was slow;
-  Pi kills the process when the tool call ends.
+- A turn fails after `timeoutSeconds` without activity for its session and
+  reports the silence ("no update from the agent for 12m"). Separate from
+  inactivity, a prompt hits a 2h hard limit even if the agent is still active.
+  The tool tears down the agent after either timeout.
 - A cold start costs seconds before the first token: `vibe-acp` boots, creates a
   session, and applies model/thinking options. Measured on Vibe 3.1.5 that was
   ~6.5s for a tool call and ~3s for the provider's first turn in a workspace.
