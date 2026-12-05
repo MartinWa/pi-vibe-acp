@@ -157,6 +157,8 @@ interface WarmSession {
   idleReap?: NodeJS.Timeout;
   /** Deadline for parked calls waiting on Pi, separate from the prompt's clock. */
   parkedTimer?: NodeJS.Timeout;
+  /** Terminal failure if the parked deadline elapsed while collecting actions. */
+  parkedExpiry?: Error;
   /** This turn's parked deadline, so the deadline follows the caller's setting. */
   parkedCallMs?: number;
   /** Resumes the prompt's own inactivity deadline once Pi has answered. */
@@ -220,13 +222,10 @@ export class VibeSessionPool {
   /**
    * Warm sessions, one per workspace, with no cap on how many are retained.
    *
-   * Bounding this is a deliberate follow-up rather than an oversight. Eviction
-   * has to dispose an agent the current turn never touched, and disposal
-   * restores the model and thinking levels that session wrote to Vibe's global
-   * `config.toml` — state shared with whichever workers stay behind. That
-   * restore has to stop crossing worker lifetimes before the pool can evict
-   * safely, and a candidate list built before an `await` can go stale while the
-   * other workspace starts a turn.
+   * The idle reaper only closes a worker that owns no work. A count cap would
+   * also need to choose among recently used workers without racing a new turn.
+   * Teardown serializes restores within a workspace, not across workers sharing
+   * the same Vibe configuration (including workers in other Pi processes).
    */
   private readonly sessions = new Map<string, WarmSession>();
   /** Per-workspace turn chain: one ACP session cannot serve two prompts at once. */
@@ -741,7 +740,8 @@ export class VibeSessionPool {
         },
       };
     } catch (error) {
-      await this.dropSession(options.cwd, session);
+      if (session.parkedExpiry) await this.awaitTeardowns(options.cwd);
+      else await this.dropSession(options.cwd, session);
       throw explainTurnError(error, session.authMethodCount, {
         stage: session.lastStage,
         silentMs: Date.now() - session.lastUpdateAt,
@@ -851,9 +851,11 @@ export class VibeSessionPool {
         // Sibling calls from one model step arrive back to back; collect them
         // into a single set of Pi tool calls instead of several rounds.
         await delay(PARK_COLLECT_MS);
+        if (session.parkedExpiry) throw session.parkedExpiry;
         return { kind: "parked", parks: this.drainParks(session) };
       }
 
+      if (session.parkedExpiry) throw session.parkedExpiry;
       const { settled } = raced;
       if (!settled.ok) {
         if (settled.error instanceof AcpAbortError) {
@@ -896,8 +898,8 @@ export class VibeSessionPool {
   private holdForParkedCalls(session: WarmSession): void {
     if (session.parkedTimer) return;
     const limit = session.parkedCallMs ?? PARKED_CALL_TIMEOUT_MS;
-    if (limit <= 0) return;
     session.resumePromptInactivity ??= session.client.pausePromptInactivity(session.sessionId);
+    if (limit <= 0) return;
     session.parkedTimer = setTimeout(() => {
       session.parkedTimer = undefined;
       void this.expireParkedCalls(session, limit);
@@ -929,12 +931,10 @@ export class VibeSessionPool {
    */
   private async expireParkedCalls(session: WarmSession, limitMs: number): Promise<void> {
     if (this.sessions.get(session.cwd) !== session) return;
+    const message = `Pi did not report a result for this action within ${formatLimit(limitMs)}`;
+    session.parkedExpiry = new Error(message);
     const orphaned = takeParks(session);
-    for (const park of orphaned) {
-      park.deferred.fail(
-        `Pi did not report a result for this action within ${formatLimit(limitMs)}`,
-      );
-    }
+    for (const park of orphaned) park.deferred.fail(message);
     debugLog("park.expired", {
       cwd: session.cwd,
       sessionId: session.sessionId,
@@ -1037,7 +1037,7 @@ export class VibeSessionPool {
         {
           name: clientName,
           title: "Pi",
-          version: options.clientVersion ?? "unknown",
+          version: effectiveClientVersion(options),
         },
         { signal: options.signal },
       );
@@ -1199,7 +1199,22 @@ function effectiveEnv(options: Pick<VibeProviderTurnOptions, "env">): NodeJS.Pro
 function effectiveClientName(
   options: Pick<VibeProviderTurnOptions, "clientName" | "env">,
 ): string {
-  return options.clientName ?? effectiveEnv(options).PI_VIBE_ACP_CLIENT_NAME ?? "pi";
+  return options.clientName ?? readLaunchEnv(effectiveEnv(options), "PI_VIBE_ACP_CLIENT_NAME") ?? "pi";
+}
+
+function effectiveClientVersion(options: Pick<VibeProviderTurnOptions, "clientVersion">): string {
+  return options.clientVersion ?? "unknown";
+}
+
+function readLaunchEnv(env: NodeJS.ProcessEnv, name: string): string | undefined {
+  if (process.platform !== "win32") return env[name];
+  // Match spawn: Windows keys are case insensitive, but plain JS objects are
+  // not. When both casing variants are present, spawn keeps the first sorted key.
+  let first: string | undefined;
+  for (const key in env) {
+    if (key.toUpperCase() === name && (first === undefined || key < first)) first = key;
+  }
+  return first === undefined ? undefined : env[first];
 }
 
 /**
@@ -1213,13 +1228,17 @@ function effectiveClientName(
  * against the old launch.
  */
 export function describeLaunch(
-  options: Pick<VibeProviderTurnOptions, "command" | "args" | "env" | "clientName">,
+  options: Pick<VibeProviderTurnOptions, "command" | "args" | "env" | "clientName" | "clientVersion">,
 ): string {
   const env = effectiveEnv(options);
-  const parts = [resolveCommand(options.command), ...(options.args ?? [])];
-  for (const name of LAUNCH_ENV_NAMES) parts.push(`${name}=${env[name] ?? ""}`);
-  parts.push(`clientName=${effectiveClientName(options)}`);
-  return parts.join("\u0000");
+  const profile = [
+    resolveCommand(options.command),
+    options.args ?? [],
+    LAUNCH_ENV_NAMES.map((name) => readLaunchEnv(env, name) ?? null),
+    effectiveClientName(options),
+    effectiveClientVersion(options),
+  ];
+  return createHash("sha256").update(JSON.stringify(profile)).digest("hex");
 }
 
 /**

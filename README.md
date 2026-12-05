@@ -277,13 +277,11 @@ Vibe kept a different model or mode, the tool result says so.
   `~/.vibe`, not in Pi's session tree. The provider does keep one warm session
   per workspace, but only while the Pi transcript still matches what Vibe has
   been told, and only while the agent was launched the same way. A different
-  binary, arguments, `PATH`/`HOME`/`XDG_CONFIG_HOME`/`VIBE_HOME`, or ACP client name is a
-  different launch, so the old agent is closed and replaced instead of reused.
-- Warm agents are not capped by count yet: every workspace you talk to keeps one
-  running until it is replaced or reset. Bounding the pool means evicting an
-  agent the user did not touch, and disposal restores the model/thinking levels
-  that session changed in Vibe's own config, so it needs that teardown reworked
-  first — tracked as a follow-up in `VibeSessionPool`.
+  binary, arguments, `PATH`/`HOME`/`XDG_CONFIG_HOME`/`VIBE_HOME`, or ACP client
+  name or version is a different launch, so the old agent is closed and replaced.
+- Idle workers are reaped, but the pool has no hard worker-count cap. Settings
+  restores are serialized within a workspace; workers in separate workspaces or
+  Pi processes can still share Vibe's persisted model and thinking settings.
 
 ## Development
 

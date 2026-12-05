@@ -4,7 +4,12 @@ on:
   push:
     branches: [main]
   pull_request:
-    branches: [main]
+    branches:
+      - main
+      # Base branches of the open warm-session stack.
+      - fix/launch-profile-reuse
+      - feat/idle-reaper-and-parked-timeout
+      - test/retry-classification
 
 permissions:
   contents: read
