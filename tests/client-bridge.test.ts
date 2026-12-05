@@ -29,7 +29,7 @@ import {
   VIBE_API_ID,
 } from "../extensions/lib/provider.js";
 import { modelFromDiscovery } from "../extensions/lib/provider-models.js";
-import { isClientMethodAdvertised, VibeSessionPool } from "../extensions/lib/provider-session.js";
+import { describeSessionDecision, isClientMethodAdvertised, VibeSessionPool } from "../extensions/lib/provider-session.js";
 import { delay, FAKE_AGENT, waitFor } from "./helpers.js";
 
 test("client methods are limited to capabilities negotiated at initialize", () => {
@@ -361,6 +361,7 @@ test("a parked turn whose action never arrives rebuilds the workspace", async ()
     const rebuilt = pool.getStatus(dir);
     assert.ok(rebuilt, "the workspace was left with no usable session");
     assert.equal(second.stopReason, "toolUse");
+    assert.equal(pool.getLastDecision(dir)?.reason, "abandoned-prompt");
 
     // Only a rebuilt session starts a new agent process, and a new process is
     // the only way the abandoned transcript gets sent as a cold prompt. The last
@@ -451,6 +452,9 @@ test("Vibe's write and command become Pi tool calls, and Pi's results answer the
     assert.match(text, /write=ok/);
     assert.match(text, /exit=0/);
     assert.match(text, /out=hello/);
+    // Each later turn answered a parked request on the same Vibe turn, so the
+    // record has to say it resumed rather than rebuilt.
+    assert.equal(pool.getLastDecision(dir)?.reason, "resumed");
     // One Vibe session served all three Pi turns. Its spend is separate from
     // the final Pi message's context estimate.
     assert.equal(pool.getStatus(dir)?.cumulativeUsage?.inputTokens, 12);
@@ -533,6 +537,10 @@ test("a parked action whose answer never arrives fails on its own deadline and d
 
     await waitFor(() => pool.getStatus(dir) === undefined, "the abandoned worker to be dropped");
 
+    const expired = pool.getLastDecision(dir);
+    assert.equal(expired?.reason, "parked-expiry");
+    assert.match(describeSessionDecision(expired!), /^closed · .*parked action/);
+
     // The agent is answered rather than left blocked on a request nobody owns.
     await waitFor(() => {
       try {
@@ -544,6 +552,16 @@ test("a parked action whose answer never arrives fails on its own deadline and d
     const report = JSON.parse(readFileSync(reportPath, "utf8"));
     assert.match(report.clientToolResults[0].error?.message ?? "", /did not report a result/);
     assert.equal(report.clientToolResults[0].error?.code, -32603);
+
+    const rebuilt = await pool.runTurn({
+      ...spec,
+      args: [FAKE_AGENT, "--behavior", "provider-multi", "--report", join(dir, "new.json")],
+      messages: [userMessage("Next question")],
+    });
+    assert.equal(rebuilt.stopReason, "end_turn");
+    const decision = pool.getLastDecision(dir);
+    assert.equal(decision?.reason, "parked-expiry");
+    assert.match(describeSessionDecision(decision!), /^rebuilt · .*parked action/);
   } finally {
     await pool.reset();
     rmSync(dir, { recursive: true, force: true });
@@ -565,6 +583,7 @@ test("a deadline during batch collection does not hand Pi an empty tool turn", a
       parkedCallMs: 30,
     }), /Pi did not report a result.*30ms/);
     assert.equal(pool.getStatus(dir), undefined);
+    assert.equal(pool.getLastDecision(dir)?.reason, "parked-expiry");
   } finally {
     await pool.reset();
     rmSync(dir, { recursive: true, force: true });

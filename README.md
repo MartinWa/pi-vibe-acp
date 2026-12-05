@@ -87,7 +87,7 @@ If you want Pi to own the tool loop — every action rendered and approved
 by Pi — use `pi-claude-code`-style providers; ACP agents bring their own.
 
 Commands:
-- `/vibe` — print agent identity, protocol version, provider settings, warm session status, and session options (no prompt, no token spend).
+- `/vibe` — print agent identity, protocol version, provider settings, warm session status, why the last turn reused or rebuilt it, and session options (no prompt, no token spend).
 - `/vibe mode [ask|accept-edits|smart-approve|auto-approve|default]` — set or pick Vibe's approval policy for provider turns.
 - `/vibe permission [deny|ask|approve|default]` — set or pick how provider turns answer Vibe's permission requests.
 - `/vibe reset` — close and clear the warm ACP session for this workspace.
@@ -126,6 +126,29 @@ enable it.
 
 `/vibe` prints the agent's identity, protocol version, advertised auth methods,
 and session options (no prompt, no token spend).
+
+It also prints why the last turn kept or rebuilt its warm session:
+
+```
+last turn: reused · the transcript continued the warm session, so only the delta was sent · 4s ago
+last turn: rebuilt · Pi's client tools changed, which is only negotiated at startup · 12s ago
+last turn: rebuilt · no warm session: the previous one closed after its prompt timed out · 2m01s ago
+```
+
+A reuse costs nothing; a rebuild pays the handshake and loses the agent's prompt
+cache, so the reason it happened is worth keeping — the status bar is overwritten
+by the next update. Reasons covered: resumed after a delegated action, reused,
+adopted a prewarmed agent, cold start, transcript divergence (system prompt,
+earlier message, or the last reply changed), changed client tools, a changed
+launch profile, idle expiry, an unsuccessful open, or a parked turn that was
+abandoned or expired.
+It also reports whether the turn's session was then closed by a
+cancel, timeout, or error.
+
+This is a report about decisions the provider already made; it changes none of
+them. The text is a fixed vocabulary — no prompts, transcript messages,
+environment values, agent error text, or capability fingerprints, because
+`/vibe` output is what ends up in a bug report.
 
 ## Permissions
 
