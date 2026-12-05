@@ -1,5 +1,13 @@
 # Changelog
 
+## [Unreleased]
+
+- Keep each step's reasoning above its own text on multi-step provider turns.
+  When Vibe reasons again after narrating a step, the open text block now closes
+  before the next thinking block starts, so later text lands in its own block
+  under that step's reasoning instead of appending to the earlier narration, and
+  a trailing thought no longer triggers the empty-reply fallback.
+
 ## [0.3.5] - 2026-12-02
 
 - Token counts no longer understate every turn after the first. `vibe-acp`
