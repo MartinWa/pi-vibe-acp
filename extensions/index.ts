@@ -9,7 +9,7 @@ import {
   type CreateVibeProviderOptions,
   type VibeProviderRuntimeSettings,
 } from "./lib/provider.js";
-import { VibeSessionPool } from "./lib/provider-session.js";
+import { describeSessionDecision, VibeSessionPool } from "./lib/provider-session.js";
 import {
   formatDuration,
   formatUsage,
@@ -392,6 +392,7 @@ export default function (pi: ExtensionAPI) {
           clientName: process.env.PI_VIBE_ACP_CLIENT_NAME ?? "pi",
         });
         const warm = pool.getStatus(ctx.cwd);
+        const decision = pool.getLastDecision(ctx.cwd);
         const lines = [
           `agent: ${doctor.agent?.name ?? "unknown"} ${doctor.agent?.version ?? ""}`.trim(),
           `protocol: v${doctor.protocolVersion}`,
@@ -403,6 +404,9 @@ export default function (pi: ExtensionAPI) {
         ];
         const modelCallUsage = formatUsage(warm?.cumulativeUsage);
         if (modelCallUsage) lines.push(`warm session model-call usage: ${modelCallUsage}`);
+        // Why the last turn paid for a handshake or skipped one. The status bar
+        // that showed this is overwritten by the next update.
+        if (decision) lines.push(`last turn: ${describeSessionDecision(decision)}`);
         for (const option of doctor.configOptions) {
           const values = option.options?.map((choice) => choice.value) ?? [];
           lines.push(

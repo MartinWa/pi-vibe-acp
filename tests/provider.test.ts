@@ -1105,6 +1105,7 @@ test("a different ACP client name replaces the warm worker instead of reusing it
       messages: [systemMessage("Stay brief."), userMessage("Second question")],
     });
     assert.equal(spawnCount(spawnLog), 2, "the agent that introduced itself as another client was reused");
+    assert.equal(pool.getLastDecision(dir)?.reason, "launch-config-changed");
     // Turn numbers restart because a new process is answering.
     assert.match(replaced.text, /reply 1: Second question/);
 
@@ -1400,6 +1401,7 @@ test("an idle warm session is reaped and restores the persisted model", withTemp
     // Vibe stays selected, but nothing prompted the worker: it is 160-280 MB of
     // nothing, so the pool closes it through the ordinary disposal path.
     await waitFor(() => pool.getStatus(dir) === undefined, "the idle warm session to be reaped");
+    assert.equal(pool.getLastDecision(dir)?.reason, "idle-expiry");
     await waitFor(() => {
       try {
         return JSON.parse(readFileSync(reportPath, "utf8")).configOptions.length === 2;

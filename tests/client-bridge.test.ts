@@ -361,6 +361,7 @@ test("a parked turn whose action never arrives rebuilds the workspace", async ()
     const rebuilt = pool.getStatus(dir);
     assert.ok(rebuilt, "the workspace was left with no usable session");
     assert.equal(second.stopReason, "toolUse");
+    assert.equal(pool.getLastDecision(dir)?.reason, "abandoned-prompt");
 
     // Only a rebuilt session starts a new agent process, and a new process is
     // the only way the abandoned transcript gets sent as a cold prompt. The last
@@ -451,6 +452,9 @@ test("Vibe's write and command become Pi tool calls, and Pi's results answer the
     assert.match(text, /write=ok/);
     assert.match(text, /exit=0/);
     assert.match(text, /out=hello/);
+    // Each later turn answered a parked request on the same Vibe turn, so the
+    // record has to say it resumed rather than rebuilt.
+    assert.equal(pool.getLastDecision(dir)?.reason, "resumed");
     // One Vibe session served all three Pi turns. Its spend is separate from
     // the final Pi message's context estimate.
     assert.equal(pool.getStatus(dir)?.cumulativeUsage?.inputTokens, 12);

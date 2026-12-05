@@ -38,6 +38,9 @@ const configGateValue = flag("--config-gate-value");
 // Turn number on which the agent drops the connection after replying, so a
 // warm session can fail after it has already produced output.
 const exitOnTurn = Number(flag("--exit-on-turn") ?? 0);
+// Text planted in an agent failure, so a test can prove it never reaches output
+// that gets pasted into a bug report.
+const errorSentinel = flag("--error-sentinel");
 
 const report = {
   behavior,
@@ -467,7 +470,8 @@ function handlePrompt(message) {
   }
 
   if (behavior === "exit-mid") {
-    process.stderr.write("fake agent exploded before answering\n");
+    const sentinel = errorSentinel ? `: ${errorSentinel}` : "";
+    process.stderr.write(`fake agent exploded before answering${sentinel}\n`);
     process.exit(3);
   }
 

@@ -39,6 +39,16 @@
   pre-dispatch classifications and the post-dispatch refusal, including a drop
   with zero updates and a stage string that reads as a retryable status.
 
+- `/vibe` now says why the last turn kept or rebuilt its warm ACP session:
+  reused, resumed after a delegated action, adopted a prewarmed agent, cold
+  start, transcript divergence, changed client tools, or an abandoned parked
+  turn, and whether the session then closed after a cancel, timeout, or error.
+  The decision was already visible in `PI_VIBE_ACP_DEBUG` logs but not on
+  screen. This is diagnostics only: the reuse predicate and rebuild rule are
+  unchanged, and the line is a fixed reason vocabulary with no prompts,
+  transcript messages, environment values, agent error text, or capability
+  fingerprints.
+
 - Keep each step's reasoning above its own text on multi-step provider turns.
   When Vibe reasons again after narrating a step, the open text block now closes
   before the next thinking block starts, so later text lands in its own block

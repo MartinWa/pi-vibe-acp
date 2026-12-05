@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import type { AssistantMessage, Message, ToolResultMessage } from "@earendil-works/pi-ai";
-import { AcpAbortError, AcpClient, resolveCommand } from "./acp-client.js";
+import { AcpAbortError, AcpClient, AcpTimeoutError, resolveCommand } from "./acp-client.js";
 import {
   planClientRequest,
   settleClientResult,
@@ -30,6 +30,7 @@ import {
   stripAnsi,
   type VibePermission,
 } from "./vibe.js";
+import { formatDuration } from "./render.js";
 import { debugLog } from "./debug.js";
 
 export interface ConversationSyncState {
@@ -104,6 +105,61 @@ export interface WarmSessionInfo {
   cwd: string;
   applied: { mode?: string; model?: string; thinking?: string };
   cumulativeUsage?: AcpUsage;
+}
+
+/**
+ * Why a turn kept the warm session it found, or rebuilt it.
+ *
+ * A rebuild costs a handshake (spawn, `initialize`, `session/new`) and loses the
+ * agent's prompt cache, so the reason it happened is worth keeping: the status
+ * bar is overwritten by the next update and the agent's frames are gone once
+ * consumed.
+ *
+ * This is a report about a decision the session code already made. It never
+ * drives one: the reuse predicate and the rebuild rule below are the existing
+ * ones, unchanged.
+ */
+export type SessionDecisionReason =
+  /** Pi's tool results resumed a turn that was parked on a delegated action. */
+  | "resumed"
+  /** The transcript continued the warm conversation; only the delta was sent. */
+  | "reused"
+  /** A prewarmed agent that had never been prompted was adopted as-is. */
+  | "adopted"
+  /** Nothing was warm for this workspace, so the agent had to be opened. */
+  | "cold-start"
+  /** Warm session, but the conversation no longer continues it. */
+  | "transcript-divergence"
+  /** Pi's client tool set changed, which can only be negotiated at `initialize`. */
+  | "capabilities-changed"
+  /** A parked turn was cancelled because Pi never reported its action's result. */
+  | "abandoned-prompt"
+  /** The worker was launched with a different profile. */
+  | "launch-config-changed"
+  /** The idle reaper closed the previous worker. */
+  | "idle-expiry"
+  /** The new ACP session failed to open. */
+  | "open-failed";
+
+/** Why a turn's warm session was closed at the end of that turn. */
+export type SessionDropReason = "cancelled" | "timeout" | "error";
+
+export interface SessionDecision {
+  reason: SessionDecisionReason;
+  /**
+   * One line of fixed diagnostic text. Never a prompt, a transcript message, an
+   * environment value, an agent error, or a capability fingerprint: `/vibe`
+   * output ends up in bug reports.
+   */
+  detail: string;
+  /** True when the turn continued a conversation the agent already had. */
+  reused: boolean;
+  /** Epoch ms when the decision was made. */
+  at: number;
+  /** The ACP session this turn used, absent if none opened. */
+  sessionId?: string;
+  /** Set when this turn's session was closed afterwards, which the next turn inherits. */
+  dropped?: SessionDropReason;
 }
 
 interface ActiveTurnCallbacks {
@@ -233,6 +289,8 @@ export class VibeSessionPool {
   private readonly queues = new Map<string, Promise<unknown>>();
   /** Agents being opened ahead of a turn, so a request for the same cwd waits. */
   private readonly prewarming = new Map<string, { abort: AbortController; task: Promise<void> }>();
+  /** Why the last turn in each workspace kept or rebuilt its session. */
+  private readonly decisions = new Map<string, SessionDecision>();
   /**
    * Teardowns in flight, keyed by workspace.
    *
@@ -263,11 +321,28 @@ export class VibeSessionPool {
     };
   }
 
+  /**
+   * Why the last turn in this workspace reused or rebuilt its session.
+   *
+   * Kept per workspace rather than per session: the interesting case is usually
+   * a rebuild, which leaves no warm session to ask.
+   */
+  getLastDecision(cwd: string): SessionDecision | undefined {
+    const decision = this.decisions.get(cwd);
+    if (!decision) return undefined;
+    return { ...decision };
+  }
+
   async reset(cwd?: string): Promise<void> {
     const warming = cwd === undefined ? [...this.prewarming.values()] : [this.prewarming.get(cwd)];
     const sessions = cwd === undefined ? [...this.sessions.values()] : [this.sessions.get(cwd)];
-    if (cwd === undefined) this.sessions.clear();
-    else this.sessions.delete(cwd);
+    if (cwd === undefined) {
+      this.sessions.clear();
+      this.decisions.clear();
+    } else {
+      this.sessions.delete(cwd);
+      this.decisions.delete(cwd);
+    }
 
     // Abort the handshake instead of leaving a child alive until its deadline.
     // Keep it tracked until teardown so a later turn cannot race its cleanup.
@@ -327,6 +402,11 @@ export class VibeSessionPool {
         return;
       }
       debugLog("session.idle-reap", { cwd, sessionId: session.sessionId, idleMs: this.idleReapMs });
+      this.recordDecision(cwd, {
+        reason: "idle-expiry",
+        detail: "the previous worker reached its idle limit",
+        reused: false,
+      });
       void this.dropSession(cwd, session);
     }, this.idleReapMs);
     session.idleReap.unref?.();
@@ -466,6 +546,10 @@ export class VibeSessionPool {
     let promptText: string | undefined;
     let reusedSession = false;
     let deliveries: Array<{ call: ParkedCall; result: ToolResultMessage }> = [];
+    // Named once per turn and recorded in `finally`, so every exit path — reuse,
+    // rebuild, park, cancel, timeout — explains itself the same way.
+    let selection: { reason: SessionDecisionReason; detail: string } | undefined;
+    let dropNote: SessionDropReason | undefined;
 
     // Mid-turn resume: Pi ran the action Vibe is waiting on, so answer the parked
     // request and pick the same Vibe turn back up instead of starting a new one.
@@ -483,7 +567,20 @@ export class VibeSessionPool {
         reusedSession = true;
         // The same request is still in flight; there is nothing new to prompt.
         promptText = undefined;
+        selection = {
+          reason: "resumed",
+          detail: "Pi's tool results resumed the turn that was parked on them",
+        };
       } else {
+        selection = deliveries.length > 0
+          ? {
+              reason: "capabilities-changed",
+              detail: "the parked turn was cancelled because Pi's client tools changed",
+            }
+          : {
+              reason: "abandoned-prompt",
+              detail: "the parked turn was cancelled: Pi moved on without reporting its action's result",
+            };
         // Pi's transcript moved on without delivering (abort, retry, or a new
         // user turn). Cancel the suspended turn: leaving it running would wedge
         // the workspace behind a prompt nobody is left to answer.
@@ -508,13 +605,32 @@ export class VibeSessionPool {
         debugLog("session.adopt", { cwd: options.cwd, sessionId: current.sessionId });
         session = current;
         promptText = renderColdPrompt(systemPrompt, options.messages);
+        selection ??= {
+          reason: "adopted",
+          detail: "adopted the prewarmed agent before its first prompt",
+        };
       } else if (canReuse && current?.sync) {
         debugLog("session.reuse", { cwd: options.cwd, sessionId: current.sessionId });
         session = current;
         reusedSession = true;
         const deltaMessages = options.messages.slice(current.sync.syncedInputCount + 1);
         promptText = renderDeltaPrompt(deltaMessages);
+        selection ??= {
+          reason: "reused",
+          detail: "the transcript continued the warm session, so only the delta was sent",
+        };
       } else {
+        // Diagnostics only: this names the rebuild the branch above decided on,
+        // and never decides anything itself.
+        selection ??= describeRebuild({
+          current,
+          bridgeChanged: current !== undefined && current.bridgeKey !== bridgeKey,
+          launchChanged: current !== undefined && current.launchKey !== launchKey,
+          divergence: current
+            ? describeDivergence(current, systemPrompt, options.messages)
+            : undefined,
+          priorDecision: this.decisions.get(options.cwd),
+        });
         if (current) {
           debugLog("session.replaced", {
             cwd: options.cwd,
@@ -524,7 +640,18 @@ export class VibeSessionPool {
           });
           await this.dropSession(options.cwd, current);
         }
-        session = await this.createSession(options, bridgeKey);
+        try {
+          session = await this.createSession(options, bridgeKey);
+        } catch (error) {
+          if (!options.signal?.aborted) {
+            this.recordDecision(options.cwd, {
+              reason: "open-failed",
+              detail: selection.detail,
+              reused: false,
+            });
+          }
+          throw error;
+        }
         this.sessions.set(options.cwd, session);
         this.armIdleReap(options.cwd, session);
         promptText = renderColdPrompt(systemPrompt, options.messages);
@@ -714,6 +841,7 @@ export class VibeSessionPool {
         // An aborted turn leaves Vibe's internal conversation state uncertain;
         // drop the warm session so the next turn starts cleanly.
         await this.dropSession(options.cwd, session);
+        dropNote = "cancelled";
       }
 
       const inputCount = options.messages.length;
@@ -742,6 +870,14 @@ export class VibeSessionPool {
       };
     } catch (error) {
       await this.dropSession(options.cwd, session);
+      // A turn that failed or timed out took its session with it; naming which
+      // one is what explains the rebuild the next turn has to pay for. The error
+      // text itself is not kept: `/vibe` reports fixed reasons only.
+      dropNote = error instanceof AcpTimeoutError
+        ? "timeout"
+        : error instanceof AcpAbortError
+          ? "cancelled"
+          : "error";
       throw explainTurnError(error, session.authMethodCount, {
         stage: session.lastStage,
         silentMs: Date.now() - session.lastUpdateAt,
@@ -753,7 +889,33 @@ export class VibeSessionPool {
       // keeps one that finds work in flight and re-arms itself, and a session
       // dropped by the catch no longer belongs to the pool.
       if (this.sessions.get(options.cwd) === session) this.armIdleReap(options.cwd, session);
+      // Every selection path names its reason; the fallback only covers a path
+      // that returned without selecting a session, which none does.
+      const decided = selection ?? {
+        reason: "cold-start" as const,
+        detail: "no warm session for this workspace",
+      };
+      this.recordDecision(options.cwd, {
+        reason: decided.reason,
+        detail: decided.detail,
+        reused: reusedSession,
+        sessionId: session.sessionId,
+        dropped: dropNote,
+      });
     }
+  }
+
+  /** Keep one line per turn on how the warm session was kept or rebuilt. */
+  private recordDecision(cwd: string, decision: Omit<SessionDecision, "at">): void {
+    const full: SessionDecision = { ...decision, at: Date.now() };
+    this.decisions.set(cwd, full);
+    debugLog("session.decision", {
+      cwd,
+      reason: full.reason,
+      reused: full.reused,
+      sessionId: full.sessionId,
+      dropped: full.dropped,
+    });
   }
 
   /**
@@ -1249,25 +1411,132 @@ function delay(ms: number): Promise<void> {
   });
 }
 
+/**
+ * Whether the warm session can continue this transcript.
+ *
+ * This is the reuse predicate, and the only one: `describeDivergence` below
+ * explains the reason a `false` produced, it never decides anything.
+ */
 function canContinueSession(
   session: WarmSession,
   systemPrompt: string,
   messages: readonly Message[],
 ): boolean {
+  return describeDivergence(session, systemPrompt, messages) === undefined;
+}
+
+/**
+ * Why the warm transcript cannot continue with these messages, or `undefined`
+ * when it can.
+ *
+ * Each divergence gets its own wording: "rebuilt" alone does not tell anyone
+ * whether the conversation was edited, retried, or merely expected to continue
+ * a reply the agent never produced.
+ */
+function describeDivergence(
+  session: WarmSession,
+  systemPrompt: string,
+  messages: readonly Message[],
+): string | undefined {
   const sync = session.sync;
-  if (!sync) return false;
-  if (sync.systemPrompt !== systemPrompt) return false;
+  if (!sync) return "the session has no completed turn to continue";
+  if (sync.systemPrompt !== systemPrompt) return "the system prompt changed";
   // Next turn must contain: previous inputs + previous assistant reply + >=1 new message.
-  if (messages.length <= sync.syncedInputCount + 1) return false;
+  if (messages.length <= sync.syncedInputCount + 1) return "no new message to send";
 
   const previousAssistant = messages[sync.syncedInputCount];
-  if (!previousAssistant || previousAssistant.role !== "assistant") return false;
+  if (!previousAssistant || previousAssistant.role !== "assistant") {
+    return "the reply the agent produced is no longer in the transcript";
+  }
 
   const prefixFingerprint = fingerprintMessages(messages.slice(0, sync.syncedInputCount));
-  if (prefixFingerprint !== sync.syncedInputFingerprint) return false;
+  if (prefixFingerprint !== sync.syncedInputFingerprint) return "an earlier message changed";
 
   const assistantFingerprint = fingerprintMessages([previousAssistant]);
-  return assistantFingerprint === sync.syncedAssistantFingerprint;
+  if (assistantFingerprint !== sync.syncedAssistantFingerprint) {
+    return "the last reply changed (edited or retried)";
+  }
+  return undefined;
+}
+
+/**
+ * Name the reason a turn rebuilt its session instead of reusing one.
+ *
+ * This only reports the outcome of the selection above; it must never be used to
+ * decide one. Inputs are fingerprints and flags, and its output is fixed text, so
+ * nothing derived from the conversation or the environment can reach `/vibe`.
+ */
+function describeRebuild(input: {
+  current: WarmSession | undefined;
+  bridgeChanged: boolean;
+  launchChanged: boolean;
+  /** Filled in when the warm transcript cannot continue the conversation. */
+  divergence: string | undefined;
+  priorDecision?: SessionDecision;
+}): { reason: SessionDecisionReason; detail: string } {
+  const { current } = input;
+  if (input.bridgeChanged) {
+    return {
+      reason: "capabilities-changed",
+      detail: "Pi's client tools changed, which is only negotiated at startup",
+    };
+  }
+  if (input.launchChanged) {
+    return { reason: "launch-config-changed", detail: "the agent launch profile changed" };
+  }
+  if (current) {
+    return {
+      reason: "transcript-divergence",
+      detail: input.divergence ?? "the warm session could not be continued",
+    };
+  }
+  if (input.priorDecision?.reason === "idle-expiry") {
+    return { reason: "idle-expiry", detail: "the previous worker reached its idle limit" };
+  }
+  const priorDrop = input.priorDecision?.dropped;
+  return {
+    reason: "cold-start",
+    detail: priorDrop
+      ? `no warm session: the previous one closed after ${DROP_LABELS[priorDrop]}`
+      : "no warm session for this workspace",
+  };
+}
+
+const DROP_LABELS: Record<SessionDropReason, string> = {
+  cancelled: "the turn was cancelled",
+  timeout: "its prompt timed out",
+  error: "a turn failed",
+};
+
+const DECISION_LABELS: Record<SessionDecisionReason, string> = {
+  resumed: "resumed",
+  reused: "reused",
+  adopted: "adopted",
+  "cold-start": "rebuilt",
+  "transcript-divergence": "rebuilt",
+  "capabilities-changed": "rebuilt",
+  "launch-config-changed": "rebuilt",
+  "idle-expiry": "rebuilt",
+  "open-failed": "open failed",
+  "abandoned-prompt": "rebuilt",
+};
+
+/**
+ * One line for `/vibe`: why the last turn kept or rebuilt its warm session.
+ *
+ * Everything it prints comes from the fixed reason vocabulary above — never a
+ * prompt, a transcript message, an environment value, an agent error, or a
+ * capability fingerprint, because `/vibe` output ends up in bug reports.
+ */
+export function describeSessionDecision(decision: SessionDecision, now = Date.now()): string {
+  const label = decision.reason === "idle-expiry" && decision.sessionId === undefined
+    ? "closed"
+    : DECISION_LABELS[decision.reason];
+  const parts = [label, decision.detail];
+  const age = formatDuration(Math.max(0, now - decision.at));
+  if (age) parts.push(`${age} ago`);
+  if (decision.dropped) parts.push(`then closed after ${DROP_LABELS[decision.dropped]}`);
+  return parts.filter(Boolean).join(" · ");
 }
 
 /** Deterministic fingerprint of normalized conversation messages for warm-session reuse. */
