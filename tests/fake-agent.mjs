@@ -363,6 +363,54 @@ function handlePrompt(message) {
     return;
   }
 
+  if (behavior === "provider-think-after-answer") {
+    update(sessionId, {
+      sessionUpdate: "agent_thought_chunk",
+      content: { type: "text", text: "thought before" },
+    });
+    update(sessionId, {
+      sessionUpdate: "agent_message_chunk",
+      content: { type: "text", text: `reply ${turnCount}` },
+    });
+    // Vibe can reason again after text; that thought lands in its own block
+    // after the reply, and the reply must not be repeated.
+    update(sessionId, {
+      sessionUpdate: "agent_thought_chunk",
+      content: { type: "text", text: "thought after" },
+    });
+    respond(message.id, {
+      stopReason: "end_turn",
+      usage: { inputTokens: 10, outputTokens: 5, totalTokens: 15 },
+    });
+    return;
+  }
+
+  if (behavior === "provider-narrate-between-steps") {
+    // The shape Vibe produced on a live two-step turn: reasoning, a line of
+    // narration, reasoning for the next step, then the answer.
+    update(sessionId, {
+      sessionUpdate: "agent_thought_chunk",
+      content: { type: "text", text: "plan" },
+    });
+    update(sessionId, {
+      sessionUpdate: "agent_message_chunk",
+      content: { type: "text", text: "First, I check." },
+    });
+    update(sessionId, {
+      sessionUpdate: "agent_thought_chunk",
+      content: { type: "text", text: "now answer" },
+    });
+    update(sessionId, {
+      sessionUpdate: "agent_message_chunk",
+      content: { type: "text", text: "The answer is 42." },
+    });
+    respond(message.id, {
+      stopReason: "end_turn",
+      usage: { inputTokens: 10, outputTokens: 5, totalTokens: 15 },
+    });
+    return;
+  }
+
   if (behavior === "provider-overlap") {
     // Answers after a short delay so two turns issued at once really overlap if
     // the client lets them; `overlaps` records that the client did not serialize.

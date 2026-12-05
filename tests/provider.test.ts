@@ -326,6 +326,88 @@ test("provider streams thinking, text, status, and reuses warm session with delt
   assert.equal(report.closeSession, true);
 }));
 
+test("a trailing thought closes the reply block without duplicating it", withTempDir(async (dir) => {
+  // Closing the text block when a thought arrives leaves no open text for the
+  // end of the turn, so the "no text came back" fallback must not run: it would
+  // append the whole reply a second time. The event order pins that the reply
+  // block closes before the next thought opens.
+  const pool = new VibeSessionPool();
+  const provider = createVibeProvider({
+    pool,
+    getCwd: () => dir,
+    getSettings: () => ({ permission: "deny" }),
+    ui: { hasUI: () => false, setStatus: () => {} },
+    args: [FAKE_AGENT, "--behavior", "provider-think-after-answer"],
+  });
+
+  await provider.auth.apiKey!.resolve({
+    ctx: authCtx({ VIBE_ACP_BIN: process.execPath }),
+    signal: new AbortController().signal,
+  });
+
+  try {
+    const stream = provider.streamSimple!(fakeModel(), transcript([userMessage("Question")]), {
+      reasoning: "high",
+    });
+    const events = await collectEvents(stream);
+    const done = events.at(-1) as Extract<AssistantMessageEvent, { type: "done" }>;
+    assert.deepEqual(done.message.content.map((block) => block.type), ["thinking", "text", "thinking"]);
+    assert.equal((done.message.content[0] as { thinking: string }).thinking, "thought before");
+    assert.equal((done.message.content[1] as { text: string }).text, "reply 1");
+    assert.equal((done.message.content[2] as { thinking: string }).thinking, "thought after");
+    assert.deepEqual(
+      events.flatMap((event) =>
+        event.type === "thinking_start" || event.type === "text_start" || event.type === "text_end"
+          ? [`${event.type}:${event.contentIndex}`]
+          : [],
+      ),
+      ["thinking_start:0", "text_start:1", "text_end:1", "thinking_start:2"],
+    );
+  } finally {
+    await pool.reset();
+  }
+}));
+
+test("each step's reasoning sits above the text it belongs to, answer last", withTempDir(async (dir) => {
+  // Live shape from vibe-acp 3.1.5 on a two-step turn: narration, reasoning for
+  // the next step, answer. A shared text block made the answer the tail of a
+  // block that had been growing since the first narration line, and merged
+  // reasoning put step 2's thought above step 1's text.
+  const pool = new VibeSessionPool();
+  const provider = createVibeProvider({
+    pool,
+    getCwd: () => dir,
+    getSettings: () => ({ permission: "deny" }),
+    ui: { hasUI: () => false, setStatus: () => {} },
+    args: [FAKE_AGENT, "--behavior", "provider-narrate-between-steps"],
+  });
+
+  await provider.auth.apiKey!.resolve({
+    ctx: authCtx({ VIBE_ACP_BIN: process.execPath }),
+    signal: new AbortController().signal,
+  });
+
+  try {
+    const stream = provider.streamSimple!(fakeModel(), transcript([userMessage("Question")]), {
+      reasoning: "high",
+    });
+    const events = await collectEvents(stream);
+    const done = events.at(-1) as Extract<AssistantMessageEvent, { type: "done" }>;
+    assert.deepEqual(done.message.content.map((block) => block.type), [
+      "thinking",
+      "text",
+      "thinking",
+      "text",
+    ]);
+    assert.equal((done.message.content[0] as { thinking: string }).thinking, "plan");
+    assert.equal((done.message.content[1] as { text: string }).text, "First, I check.");
+    assert.equal((done.message.content[2] as { thinking: string }).thinking, "now answer");
+    assert.equal((done.message.content[3] as { text: string }).text, "The answer is 42.");
+  } finally {
+    await pool.reset();
+  }
+}));
+
 test("provider counts a per-turn prompt result without losing the session totals", withTempDir(async (dir) => {
   // Vibe 3.2.0 sends this turn's spend in the prompt result and the session's
   // cumulative counters in `usage_update`. Treating the result as a total used

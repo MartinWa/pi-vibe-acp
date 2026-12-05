@@ -2,6 +2,12 @@
 
 ## [Unreleased]
 
+- Keep each step's reasoning above its own text on multi-step provider turns.
+  When Vibe reasons again after narrating a step, the open text block now closes
+  before the next thinking block starts, so later text lands in its own block
+  under that step's reasoning instead of appending to the earlier narration, and
+  a trailing thought no longer triggers the empty-reply fallback.
+
 - Reset `session/prompt`'s inactivity timeout on updates and supported requests
   for the same session. A separate 2h hard limit stops prompts even if the
   agent stays active and reports that limit separately from inactivity.

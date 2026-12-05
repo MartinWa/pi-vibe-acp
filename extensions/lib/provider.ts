@@ -280,6 +280,11 @@ export function createVibeRuntime(deps: CreateVibeProviderOptions): {
 
       const ensureThinking = (): number => {
         if (thinkingIndex !== -1) return thinkingIndex;
+        // Vibe reasons again between steps: a thought after text closes that
+        // text so the next one gets its own block.
+        // shortcut: a thought arriving mid-text splits the reply in two, which
+        // breaks an open code fence, split on fences if agents reason mid-text.
+        closeText();
         thinkingIndex = output.content.length;
         output.content.push({ type: "thinking", thinking: "" });
         stream.push({ type: "thinking_start", contentIndex: thinkingIndex, partial: output });
@@ -305,6 +310,18 @@ export function createVibeRuntime(deps: CreateVibeProviderOptions): {
         output.content.push({ type: "text", text: "" });
         stream.push({ type: "text_start", contentIndex: textIndex, partial: output });
         return textIndex;
+      };
+
+      const closeText = (): void => {
+        if (textIndex === -1) return;
+        const block = output.content[textIndex] as { type: "text"; text: string };
+        stream.push({
+          type: "text_end",
+          contentIndex: textIndex,
+          content: block.text,
+          partial: output,
+        });
+        textIndex = -1;
       };
 
       const turnStartedAt = Date.now();
@@ -393,15 +410,7 @@ export function createVibeRuntime(deps: CreateVibeProviderOptions): {
           // them with its own permissions and rendering, and the tool results
           // resume this same Vibe turn on the next request.
           closeThinking();
-          if (textIndex !== -1) {
-            const block = output.content[textIndex] as { type: "text"; text: string };
-            stream.push({
-              type: "text_end",
-              contentIndex: textIndex,
-              content: block.text,
-              partial: output,
-            });
-          }
+          closeText();
           for (const park of result.parks) {
             const toolCall: ToolCall = {
               type: "toolCall",
@@ -422,16 +431,11 @@ export function createVibeRuntime(deps: CreateVibeProviderOptions): {
         }
 
         closeThinking();
+        closeText();
 
-        if (textIndex !== -1) {
-          const block = output.content[textIndex] as { type: "text"; text: string };
-          stream.push({
-            type: "text_end",
-            contentIndex: textIndex,
-            content: block.text,
-            partial: output,
-          });
-        } else if (!result.cancelled) {
+        // A thought or a tool call may have closed the reply block already;
+        // only a turn that never produced one needs the fallback.
+        if (!result.cancelled && !output.content.some((block) => block.type === "text")) {
           const idx = ensureText();
           const fallback = result.text || "(Vibe returned no text)";
           const block = output.content[idx] as { type: "text"; text: string };
