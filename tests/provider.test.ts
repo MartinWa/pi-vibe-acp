@@ -245,9 +245,8 @@ for (const behavior of ["provider-context", "provider-no-context"]) {
         ? 32_000
         : [...messages, message].reduce((sum, entry) => sum + estimateTokens(entry), 0);
       assert.equal(calculateContextTokens(message.usage), expected);
-      assert.equal(message.usage.input + message.usage.cacheRead + message.usage.output, expected);
-      const promptOccupied = expected - message.usage.output;
-      assert.equal(message.usage.cacheRead, Math.min(promptOccupied, Math.round((promptOccupied * 1_288_576) / 1_302_686)));
+      assert.equal(message.usage.input + message.usage.output, expected);
+      assert.equal(message.usage.cacheRead, 0);
       assert.deepEqual(pool.getStatus(dir)?.cumulativeUsage, {
         totalTokens: 1_310_846,
         inputTokens: 1_302_686,
@@ -294,8 +293,8 @@ test("provider streams thinking, text, status, and reuses warm session with delt
   assert.equal(msg1.content[0]?.type, "thinking");
   assert.equal(msg1.content[1]?.type, "text");
   assert.match((msg1.content[1] as { text: string }).text, /reply 1:/);
-  assert.equal(msg1.usage.input + msg1.usage.cacheRead + msg1.usage.output, 100);
-  assert.equal(msg1.usage.cacheRead, Math.round(((100 - msg1.usage.output) * 10) / 100));
+  assert.equal(msg1.usage.input + msg1.usage.output, 100);
+  assert.equal(msg1.usage.cacheRead, 0);
   assert.equal(msg1.usage.totalTokens, 100);
   assert.ok(statuses.some((s) => s?.includes("read: file-1.ts")));
   assert.equal(statuses.at(-1), undefined);
@@ -364,7 +363,8 @@ test("applyTurnUsage propagates cachedReadTokens while preserving context occupa
   );
   assert.equal(calculateContextTokens(single.usage), 17_166);
 
-  // Multi-call turn: totalTokens stays capped at occupied and cacheRead is scaled proportionally.
+  // Multi-call turn: totalTokens stays capped at occupied and cacheRead stays 0
+  // rather than fabricating a split from cumulative multi-call deltas.
   const multi = makeMsg();
   applyTurnUsage(multi, {
     sessionId: "s2",
@@ -379,8 +379,8 @@ test("applyTurnUsage propagates cachedReadTokens while preserving context occupa
     commitSync: () => undefined,
   }, []);
   assert.equal(multi.usage.totalTokens, 10_000);
-  assert.equal(multi.usage.input + multi.usage.cacheRead + multi.usage.output, 10_000);
-  assert.ok(multi.usage.cacheRead > 0 && multi.usage.cacheRead < 10_000);
+  assert.equal(multi.usage.input + multi.usage.output, 10_000);
+  assert.equal(multi.usage.cacheRead, 0);
 
   // No cachedReadTokens reported: cacheRead remains 0.
   const uncached = makeMsg();

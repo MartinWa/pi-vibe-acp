@@ -1,5 +1,12 @@
 # Changelog
 
+## [Unreleased]
+
+- Propagate Vibe's `cachedReadTokens` into Pi's turn `usage.cacheRead` on
+  single-call provider turns (preserving exact output/cache counts while keeping
+  `totalTokens` equal to context occupancy). Multi-call turns keep `cacheRead`
+  at `0` rather than fabricating a cache split from cumulative spend.
+
 ## [0.3.5] - 2026-12-02
 
 - Token counts no longer understate every turn after the first. `vibe-acp`

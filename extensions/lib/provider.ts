@@ -161,19 +161,18 @@ export function applyTurnUsage(
     : messages.reduce((sum, message) => sum + estimateTokens(message), replyEstimate));
   // Pi uses totalTokens for the meter and input + cacheRead for silent overflow
   // detection, so output.usage must sum to occupied rather than Vibe's multi-call
-  // cumulative spend. Split the prompt portion of occupied into uncached input
-  // and cacheRead from usageDelta so downstream trackers record cache hits.
+  // cumulative spend. When usageDelta fits within occupied (a single-call turn),
+  // preserve its exact output and cachedReadTokens; on multi-call turns ACP only
+  // reports combined occupancy, so keep cacheRead at 0 rather than inventing a
+  // cache split for the last model call.
   const delta = result.usageDelta;
   const turnPrompt = delta ? Math.max(delta.inputTokens, delta.cachedReadTokens ?? 0) : 0;
   const isSingleCall = Boolean(delta && delta.outputTokens > 0 && turnPrompt + delta.outputTokens <= occupied);
   const outputTokens = Math.min(occupied, isSingleCall ? delta!.outputTokens : replyEstimate);
   const promptOccupied = Math.max(0, occupied - outputTokens);
-  let cacheRead = 0;
-  if (delta?.cachedReadTokens && delta.cachedReadTokens > 0 && promptOccupied > 0 && turnPrompt > 0) {
-    cacheRead = turnPrompt <= promptOccupied
-      ? Math.min(promptOccupied, delta.cachedReadTokens)
-      : Math.min(promptOccupied, Math.round((promptOccupied * delta.cachedReadTokens) / turnPrompt));
-  }
+  const cacheRead = isSingleCall && delta?.cachedReadTokens && delta.cachedReadTokens > 0
+    ? Math.min(promptOccupied, delta.cachedReadTokens)
+    : 0;
   output.usage.output = outputTokens;
   output.usage.cacheRead = cacheRead;
   output.usage.input = Math.max(0, promptOccupied - cacheRead);
