@@ -35,6 +35,9 @@ const closeGate = flag("--close-gate");
 // exists, so a test controls how long a session's settings restore takes.
 const configGate = flag("--config-gate");
 const configGateValue = flag("--config-gate-value");
+// Turn number on which the agent drops the connection after replying, so a
+// warm session can fail after it has already produced output.
+const exitOnTurn = Number(flag("--exit-on-turn") ?? 0);
 
 const report = {
   behavior,
@@ -280,6 +283,17 @@ function handlePrompt(message) {
   report.prompts.push(promptText);
   turnCount += 1;
 
+  if (exitOnTurn > 0 && turnCount >= exitOnTurn) {
+    // A dropped connection on a later turn of a warm session: the agent replied
+    // first, so a retry would repeat what the user has already seen.
+    update(sessionId, {
+      sessionUpdate: "agent_message_chunk",
+      content: { type: "text", text: "half an answer" },
+    });
+    process.stderr.write("fake agent exploded after replying\n");
+    process.exit(3);
+  }
+
   if (behavior === "client-tools") {
     // Delegates the two things this client advertises, exactly as Vibe does:
     // a full-file write, then a command through create/wait/output/release.
@@ -455,6 +469,37 @@ function handlePrompt(message) {
   if (behavior === "exit-mid") {
     process.stderr.write("fake agent exploded before answering\n");
     process.exit(3);
+  }
+
+  if (behavior === "exit-mid-after-output") {
+    // A dropped connection after the reply had already started: a retry would
+    // repeat what the user has already seen.
+    update(sessionId, {
+      sessionUpdate: "agent_message_chunk",
+      content: { type: "text", text: "half an answer" },
+    });
+    process.stderr.write("fake agent exploded after replying\n");
+    process.exit(3);
+  }
+
+  if (behavior === "exit-mid-after-tool") {
+    // The agent acted before the drop, so a replay would redo the action.
+    update(sessionId, {
+      sessionUpdate: "tool_call",
+      toolCallId: "tool-1",
+      title: "bash: rm -rf build",
+      kind: "execute",
+      status: "pending",
+    });
+    process.stderr.write("fake agent exploded after acting\n");
+    process.exit(3);
+  }
+
+  if (behavior === "prompt-error") {
+    // The agent rejects the request itself: a JSON-RPC error, not a lost
+    // connection, so asking again changes nothing.
+    respondError(message.id, -32602, "this model does not support the requested mode");
+    return;
   }
 
   if (behavior === "hang" || behavior === "ignore-cancel") {
