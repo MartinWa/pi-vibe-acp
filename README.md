@@ -217,9 +217,10 @@ Two paths, two rules, because the model attribution differs.
 The provider uses Vibe's context reading, or estimates from Pi's transcript if
 Vibe doesn't report it. A single Vibe turn can make many model calls;
 summing their usage would inflate Pi's context meter and trigger unnecessary
-compaction. For actual model-call usage, check the warm session totals in
-`/vibe` instead — they are the agent's counters, so treat the dashboard as the
-billing record.
+compaction. A turn's cached reads cannot be assigned to the last model call
+from these counters, even if the turn's usage fits inside the context. See
+`/vibe` for warm-session model-call totals, including reported cache reads, and
+use the dashboard as the billing record.
 
 Older saved sessions can still show the inflated count until the next successful
 Vibe reply. If you're resuming one and want to avoid a compaction based on the
