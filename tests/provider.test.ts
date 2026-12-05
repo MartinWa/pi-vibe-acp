@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, readFileSync, rmSync, symlinkSync } from "node:fs";
+import { copyFileSync, mkdtempSync, readFileSync, rmSync, symlinkSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -23,6 +23,7 @@ import {
   fingerprintMessages,
   renderColdPrompt,
   renderDeltaPrompt,
+  describeLaunch,
   VibeSessionPool,
 } from "../extensions/lib/provider-session.js";
 import { reconcileTurnUsage, subtractUsage } from "../extensions/lib/vibe.js";
@@ -910,8 +911,9 @@ test("a different executable replaces the warm worker instead of reusing it", wi
   const reportPath = join(dir, "report.json");
   // A second path to the same program: what changes is how the agent was
   // launched, which is the thing a running process cannot be talked out of.
-  const otherBinary = join(dir, "node-alias");
-  symlinkSync(process.execPath, otherBinary);
+  const otherBinary = join(dir, process.platform === "win32" ? "node-alias.exe" : "node-alias");
+  if (process.platform === "win32") copyFileSync(process.execPath, otherBinary);
+  else symlinkSync(process.execPath, otherBinary);
 
   const pool = new VibeSessionPool();
   const spec = {
@@ -1066,6 +1068,24 @@ test("an omitted environment is the same launch as the process environment", wit
     await pool.reset();
   }
 }));
+
+test("launch profiles distinguish missing and empty search paths", () => {
+  assert.notEqual(describeLaunch({ env: {} }), describeLaunch({ env: { PATH: "" } }));
+});
+
+test("launch profiles use Windows PATH casing and duplicate precedence", {
+  skip: process.platform !== "win32",
+}, () => {
+  const withPath = (path: string) => describeLaunch({ env: { Path: path } });
+  assert.equal(withPath("first"), describeLaunch({ env: { PATH: "first" } }));
+  assert.notEqual(withPath("first"), withPath("second"));
+  assert.equal(withPath("first"), describeLaunch({ env: { Path: "ignored", PATH: "first" } }));
+});
+
+test("a changed ACP client version is a different launch", () => {
+  assert.equal(describeLaunch({}), describeLaunch({ clientVersion: "unknown" }));
+  assert.notEqual(describeLaunch({ clientVersion: "1" }), describeLaunch({ clientVersion: "2" }));
+});
 
 test("a different ACP client name replaces the warm worker instead of reusing it", withTempDir(async (dir) => {
   const spawnLog = join(dir, "spawns.log");

@@ -811,7 +811,7 @@ export class VibeSessionPool {
         {
           name: clientName,
           title: "Pi",
-          version: options.clientVersion ?? "unknown",
+          version: effectiveClientVersion(options),
         },
         { signal: options.signal },
       );
@@ -940,7 +940,22 @@ function effectiveEnv(options: Pick<VibeProviderTurnOptions, "env">): NodeJS.Pro
 function effectiveClientName(
   options: Pick<VibeProviderTurnOptions, "clientName" | "env">,
 ): string {
-  return options.clientName ?? effectiveEnv(options).PI_VIBE_ACP_CLIENT_NAME ?? "pi";
+  return options.clientName ?? readLaunchEnv(effectiveEnv(options), "PI_VIBE_ACP_CLIENT_NAME") ?? "pi";
+}
+
+function effectiveClientVersion(options: Pick<VibeProviderTurnOptions, "clientVersion">): string {
+  return options.clientVersion ?? "unknown";
+}
+
+function readLaunchEnv(env: NodeJS.ProcessEnv, name: string): string | undefined {
+  if (process.platform !== "win32") return env[name];
+  // Match spawn: Windows keys are case insensitive, but plain JS objects are
+  // not. When both casing variants are present, spawn keeps the first sorted key.
+  let first: string | undefined;
+  for (const key in env) {
+    if (key.toUpperCase() === name && (first === undefined || key < first)) first = key;
+  }
+  return first === undefined ? undefined : env[first];
 }
 
 /**
@@ -954,13 +969,17 @@ function effectiveClientName(
  * against the old launch.
  */
 export function describeLaunch(
-  options: Pick<VibeProviderTurnOptions, "command" | "args" | "env" | "clientName">,
+  options: Pick<VibeProviderTurnOptions, "command" | "args" | "env" | "clientName" | "clientVersion">,
 ): string {
   const env = effectiveEnv(options);
-  const parts = [resolveCommand(options.command), ...(options.args ?? [])];
-  for (const name of LAUNCH_ENV_NAMES) parts.push(`${name}=${env[name] ?? ""}`);
-  parts.push(`clientName=${effectiveClientName(options)}`);
-  return parts.join("\u0000");
+  const profile = [
+    resolveCommand(options.command),
+    options.args ?? [],
+    LAUNCH_ENV_NAMES.map((name) => readLaunchEnv(env, name) ?? null),
+    effectiveClientName(options),
+    effectiveClientVersion(options),
+  ];
+  return createHash("sha256").update(JSON.stringify(profile)).digest("hex");
 }
 
 /**
