@@ -259,6 +259,13 @@ Vibe kept a different model or mode, the tool result says so.
   ~6.5s for a tool call and ~3s for the provider's first turn in a workspace.
   Progress is reported throughout, and later provider turns reuse the warm
   session and skip it.
+- A turn whose prompt was already sent is never replayed automatically. Once
+  `session/prompt` leaves this client, Vibe can write files or run commands
+  before it reports anything, so a failure with no output still might have done
+  work: the error says it is not retried and Pi starts no second attempt.
+  Failures before the prompt is sent (spawn, handshake, applying options) keep
+  their own wording and whatever Pi makes of it; an abort, a rejected prompt, or
+  the 2h hard limit is final because a replay cannot change the answer.
 - A finished tool call returns its answer before the agent process has exited
   (measured 1.45s of shutdown). `session_shutdown` waits for any shutdown still
   in flight, so nothing is left behind.

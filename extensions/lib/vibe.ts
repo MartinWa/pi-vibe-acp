@@ -1,5 +1,6 @@
 import { statSync } from "node:fs";
 import { AcpAbortError, AcpClient, AcpTimeoutError } from "./acp-client.js";
+import { piRetriesFailure } from "./retry.js";
 import {
   AGENT_METHODS,
   readUsageMeta,
@@ -694,28 +695,70 @@ export class VibeAcpError extends Error {
   }
 }
 
-export function explainTurnError(
-  error: unknown,
-  authMethodCount: number,
-  /** What the agent was doing, and for how long it had said nothing. */
-  context: { stage?: string; silentMs?: number } = {},
-): Error {
-  if (error instanceof VibeAcpError) return error;
+/** What a failed turn had been doing, and whether the agent already owns it. */
+export interface TurnErrorContext {
+  /** The agent stage last reported, named in the message. */
+  stage?: string;
+  /** How long the agent had said nothing. */
+  silentMs?: number;
+  /**
+   * A `session/prompt` for this turn had already been written to the agent.
+   *
+   * Delivery is unknown, not acknowledged: the request may have reached the
+   * agent, which can write files or run commands of its own without reporting
+   * anything first. Silence is no evidence that nothing happened, so replaying
+   * the turn could repeat work that already took effect.
+   */
+  dispatched?: boolean;
+}
+
+/**
+ * Why a failed turn whose prompt was already sent is never replayed.
+ *
+ * It states what the silence hides instead of restating the underlying error,
+ * whose text can contain the very words Pi reads as transient ("connection
+ * lost", "terminated", "EPIPE"): a replay is only refused if Pi can see the
+ * refusal.
+ */
+const NOT_REPLAYED_NOTE =
+  "This turn had already been sent to the agent, so it is not retried automatically: " +
+  "the agent may already have run its own tools, and a replay would repeat that work. " +
+  "Check the reply above, and ask again if it is incomplete.";
+
+/**
+ * The fallback for a turn that failed after its prompt was sent.
+ *
+ * The text is fixed apart from how long the agent had been quiet: `stage` and
+ * the underlying error are both untrusted strings that can carry a retryable
+ * word, and this message only refuses a replay if Pi reads it that way.
+ */
+function alreadyDispatched(context: TurnErrorContext): string {
+  const quiet =
+    context.silentMs !== undefined && context.silentMs > 0
+      ? ` after ${formatSilence(context.silentMs)} without an update from the agent`
+      : "";
+  return `vibe-acp failed${quiet}. It is not retried automatically: ` +
+    "the agent may already have run its own tools, and a replay would repeat that work. " +
+    "Check the reply above, and ask again if it is incomplete.";
+}
+
+/** The message for any failure, before deciding what Pi may do with it. */
+function describeFailure(error: unknown, authMethodCount: number, context: TurnErrorContext): string {
   if (error instanceof AcpTimeoutError) {
     switch (error.method) {
       case AGENT_METHODS.initialize:
       case AGENT_METHODS.newSession:
-        return new VibeAcpError(`${error.message}. Vibe startup stalled before the prompt was sent.`);
+        return `${error.message}. Vibe startup stalled before the prompt was sent.`;
       case AGENT_METHODS.setConfigOption:
       case AGENT_METHODS.setSessionMode:
-        return new VibeAcpError(`${error.message}. Vibe did not finish applying its session settings.`);
+        return `${error.message}. Vibe did not finish applying its session settings.`;
       case AGENT_METHODS.prompt:
         if (error.kind === "hard-cap") {
-          return new VibeAcpError(`${error.message}. Retry with a smaller task.`);
+          return `${error.message}. Retry with a smaller task.`;
         }
         break;
       default:
-        return new VibeAcpError(error.message);
+        return error.message;
     }
     // A deadline that fires after total silence is not a long task: nothing came
     // back at all. Saying which one it was is the difference between waiting for
@@ -727,25 +770,50 @@ export function explainTurnError(
           (context.stage ? ` after ${context.stage}` : "") +
           ")"
         : "";
-    return new VibeAcpError(
+    return (
       `${error.message}${quiet}. Nothing is coming from vibe-acp: stop the turn and retry. ` +
-        "If the agent legitimately pauses longer between updates, raise timeoutSeconds.",
+      "If the agent legitimately pauses longer between updates, raise timeoutSeconds."
     );
   }
   const message = error instanceof Error ? error.message : String(error);
   if (/ENOENT|not found/i.test(message)) {
-    return new VibeAcpError(
+    return (
       `vibe-acp is not installed or not on PATH (${message}). Install Mistral Vibe ` +
-        "(uv tool install mistral-vibe) or point VIBE_ACP_BIN at the binary.",
+      "(uv tool install mistral-vibe) or point VIBE_ACP_BIN at the binary."
     );
   }
   if (/auth|api key|sign in|credential|401/i.test(message)) {
-    return new VibeAcpError(
+    return (
       `${message}. Vibe is not signed in: run "vibe --setup" once, or export MISTRAL_API_KEY.` +
-        (authMethodCount > 0 ? ` (agent advertised auth methods: ${authMethodCount})` : ""),
+      (authMethodCount > 0 ? ` (agent advertised auth methods: ${authMethodCount})` : "")
     );
   }
-  return new VibeAcpError(message);
+  return message;
+}
+
+/**
+ * The message Pi sees for a failed turn.
+ *
+ * Before a prompt is sent, the message is the plain explanation and Pi's own
+ * classifier decides what happens to it. Once the request may have reached the
+ * agent, a replay is never allowed, so the message is kept only while it stays
+ * final — including an error that was already explained further in, which would
+ * otherwise carry its own wording past this guard.
+ */
+export function explainTurnError(
+  error: unknown,
+  authMethodCount: number,
+  context: TurnErrorContext = {},
+): Error {
+  const alreadyExplained = error instanceof VibeAcpError;
+  const message = alreadyExplained
+    ? error.message
+    : describeFailure(error, authMethodCount, context);
+  if (!context.dispatched) {
+    return alreadyExplained ? error : new VibeAcpError(message);
+  }
+  const explained = `${message} ${NOT_REPLAYED_NOTE}`;
+  return new VibeAcpError(piRetriesFailure(explained) ? alreadyDispatched(context) : explained);
 }
 
 /** Tracks one-shot agents through session close and process disposal. */

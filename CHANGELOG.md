@@ -29,6 +29,16 @@
   `~/.vibe/config.toml`, so a prompt arriving in that window could snapshot (and
   later restore) the value the closing worker was still putting back.
 
+- Never let Pi replay a turn whose prompt was already sent. Pi auto-retries on
+  the text of the failed assistant message alone, so a dropped connection, an
+  inactivity timeout, or a broken pipe after `session/prompt` used to look
+  transient even though Vibe may have written files or run commands before
+  reporting anything. Those failures now say they are not retried, in words Pi
+  reads as final, and the dead session is dropped instead of resumed. Turns that
+  fail before the prompt is sent keep their existing wording. Tests pin both the
+  pre-dispatch classifications and the post-dispatch refusal, including a drop
+  with zero updates and a stage string that reads as a retryable status.
+
 - Keep each step's reasoning above its own text on multi-step provider turns.
   When Vibe reasons again after narrating a step, the open text block now closes
   before the next thinking block starts, so later text lands in its own block
