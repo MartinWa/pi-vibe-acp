@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [0.4.0] - 2026-12-05
+
 - Reuse a warm agent only when it was launched the same way. The pool keyed
   sessions by working directory alone, so a turn that asked for a different
   `VIBE_ACP_BIN`, a different argument list, a different `PATH`/`HOME`/
