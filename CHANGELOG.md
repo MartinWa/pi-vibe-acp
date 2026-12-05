@@ -2,10 +2,9 @@
 
 ## [Unreleased]
 
-- Propagate Vibe's `cachedReadTokens` into Pi's turn `usage.cacheRead` on
-  single-call provider turns (preserving exact output/cache counts while keeping
-  `totalTokens` equal to context occupancy). Multi-call turns keep `cacheRead`
-  at `0` rather than fabricating a cache split from cumulative spend.
+- Keep provider cache reads in `/vibe`'s model-call totals, separate from Pi's
+  context occupancy. Added regression coverage for turn-wide usage that fits
+  inside the occupancy but cannot be attributed to one model call.
 
 ## [0.3.5] - 2026-12-02
 

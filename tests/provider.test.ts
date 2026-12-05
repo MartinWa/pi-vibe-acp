@@ -12,7 +12,7 @@ import {
   type TranscriptContext,
 } from "@earendil-works/pi-ai";
 import { calculateContextTokens, estimateTokens } from "@earendil-works/pi-coding-agent";
-import { applyTurnUsage, createVibeProvider, VIBE_API_ID, VIBE_PROVIDER_ID } from "../extensions/lib/provider.js";
+import { createVibeProvider, VIBE_API_ID, VIBE_PROVIDER_ID } from "../extensions/lib/provider.js";
 import {
   buildThinkingLevelMap,
   discoverVibeModels,
@@ -222,7 +222,7 @@ test("prompt renderers format cold transcripts and keep single-user deltas clean
   assert.notEqual(fp1, fp2);
 });
 
-for (const behavior of ["provider-context", "provider-no-context"]) {
+for (const behavior of ["provider-context", "provider-no-context", "provider-estimated-fit"]) {
   test(`${behavior}: Pi context does not count repeated model calls`, withTempDir(async (dir) => {
     const pool = new VibeSessionPool();
     try {
@@ -236,7 +236,8 @@ for (const behavior of ["provider-context", "provider-no-context"]) {
         ctx: authCtx({ VIBE_ACP_BIN: process.execPath }),
         signal: new AbortController().signal,
       });
-      const messages = [userMessage("A tiny prompt")];
+      const estimateFits = behavior === "provider-estimated-fit";
+      const messages = [userMessage(estimateFits ? "x".repeat(800) : "A tiny prompt")];
       const events = await collectEvents(provider.streamSimple!(fakeModel(), transcript(messages)));
       const done = events.at(-1);
       assert.equal(done?.type, "done");
@@ -244,14 +245,15 @@ for (const behavior of ["provider-context", "provider-no-context"]) {
       const expected = behavior === "provider-context"
         ? 32_000
         : [...messages, message].reduce((sum, entry) => sum + estimateTokens(entry), 0);
+      if (estimateFits) assert.ok(expected > 125); // The entire spend fits the estimate.
       assert.equal(calculateContextTokens(message.usage), expected);
       assert.equal(message.usage.input + message.usage.output, expected);
       assert.equal(message.usage.cacheRead, 0);
       assert.deepEqual(pool.getStatus(dir)?.cumulativeUsage, {
-        totalTokens: 1_310_846,
-        inputTokens: 1_302_686,
-        cachedReadTokens: 1_288_576,
-        outputTokens: 8_160,
+        totalTokens: estimateFits ? 125 : 1_310_846,
+        inputTokens: estimateFits ? 100 : 1_302_686,
+        cachedReadTokens: estimateFits ? 10 : 1_288_576,
+        outputTokens: estimateFits ? 25 : 8_160,
       });
     } finally {
       await pool.reset();
@@ -310,9 +312,9 @@ test("provider streams thinking, text, status, and reuses warm session with delt
   assert.equal((msg2.content[1] as { text: string }).text, "reply 2: Second question");
   // Context grows even though the spend delta is the same as on turn 1.
   assert.equal(msg2.usage.input + msg2.usage.cacheRead + msg2.usage.output, 200);
-  assert.equal(msg2.usage.output, 25);
-  assert.equal(msg2.usage.cacheRead, 10);
-  assert.equal(msg2.usage.input, 165);
+  assert.equal(msg2.usage.output, estimateTokens(msg2));
+  assert.equal(msg2.usage.cacheRead, 0);
+  assert.equal(pool.getStatus(dir)?.cumulativeUsage?.cachedReadTokens, 20);
   assert.equal(msg2.usage.totalTokens, 200);
   assert.equal(pool.getStatus(dir)?.cumulativeUsage?.totalTokens, 250);
 
@@ -323,84 +325,6 @@ test("provider streams thinking, text, status, and reuses warm session with delt
   assert.equal(report.prompts[1], "Second question");
   assert.equal(report.closeSession, true);
 }));
-
-test("applyTurnUsage propagates cachedReadTokens while preserving context occupancy", () => {
-  const makeMsg = () => ({
-    role: "assistant" as const,
-    content: [{ type: "text" as const, text: "OK" }],
-    api: VIBE_API_ID,
-    provider: VIBE_PROVIDER_ID,
-    model: "deepseek-v4-1-flash-1017",
-    usage: {
-      input: 0,
-      output: 0,
-      cacheRead: 0,
-      cacheWrite: 0,
-      totalTokens: 0,
-      cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
-    },
-    stopReason: "stop" as const,
-    timestamp: 0,
-  });
-
-  // Single-call turn: exact cachedReadTokens and outputTokens preserved within occupied.
-  const single = makeMsg();
-  applyTurnUsage(single, {
-    sessionId: "s1",
-    stopReason: "end_turn",
-    cancelled: false,
-    reusedSession: true,
-    text: "OK",
-    thinking: "",
-    contextTokens: 17_166,
-    usageDelta: { inputTokens: 17_160, outputTokens: 6, totalTokens: 17_166, cachedReadTokens: 17_024 },
-    applied: {},
-    commitSync: () => undefined,
-  }, []);
-  assert.deepEqual(
-    { input: single.usage.input, output: single.usage.output, cacheRead: single.usage.cacheRead, total: single.usage.totalTokens },
-    { input: 136, output: 6, cacheRead: 17_024, total: 17_166 },
-  );
-  assert.equal(calculateContextTokens(single.usage), 17_166);
-
-  // Multi-call turn: totalTokens stays capped at occupied and cacheRead stays 0
-  // rather than fabricating a split from cumulative multi-call deltas.
-  const multi = makeMsg();
-  applyTurnUsage(multi, {
-    sessionId: "s2",
-    stopReason: "end_turn",
-    cancelled: false,
-    reusedSession: true,
-    text: "OK",
-    thinking: "",
-    contextTokens: 10_000,
-    usageDelta: { inputTokens: 40_000, outputTokens: 2_000, totalTokens: 42_000, cachedReadTokens: 30_000 },
-    applied: {},
-    commitSync: () => undefined,
-  }, []);
-  assert.equal(multi.usage.totalTokens, 10_000);
-  assert.equal(multi.usage.input + multi.usage.output, 10_000);
-  assert.equal(multi.usage.cacheRead, 0);
-
-  // No cachedReadTokens reported: cacheRead remains 0.
-  const uncached = makeMsg();
-  applyTurnUsage(uncached, {
-    sessionId: "s3",
-    stopReason: "end_turn",
-    cancelled: false,
-    reusedSession: false,
-    text: "OK",
-    thinking: "",
-    contextTokens: 500,
-    usageDelta: { inputTokens: 490, outputTokens: 10, totalTokens: 500 },
-    applied: {},
-    commitSync: () => undefined,
-  }, []);
-  assert.deepEqual(
-    { input: uncached.usage.input, output: uncached.usage.output, cacheRead: uncached.usage.cacheRead, total: uncached.usage.totalTokens },
-    { input: 490, output: 10, cacheRead: 0, total: 500 },
-  );
-});
 
 test("provider counts a per-turn prompt result without losing the session totals", withTempDir(async (dir) => {
   // Vibe 3.2.0 sends this turn's spend in the prompt result and the session's

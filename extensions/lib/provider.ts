@@ -150,7 +150,7 @@ function emptyUsage(): AssistantMessage["usage"] {
   };
 }
 
-export function applyTurnUsage(
+function applyTurnUsage(
   output: AssistantMessage,
   result: VibeProviderTurnResult,
   messages: readonly Message[],
@@ -159,23 +159,13 @@ export function applyTurnUsage(
   const occupied = result.contextTokens ?? (result.cancelled
     ? 0
     : messages.reduce((sum, message) => sum + estimateTokens(message), replyEstimate));
-  // Pi uses totalTokens for the meter and input + cacheRead for silent overflow
-  // detection, so output.usage must sum to occupied rather than Vibe's multi-call
-  // cumulative spend. When usageDelta fits within occupied (a single-call turn),
-  // preserve its exact output and cachedReadTokens; on multi-call turns ACP only
-  // reports combined occupancy, so keep cacheRead at 0 rather than inventing a
-  // cache split for the last model call.
-  const delta = result.usageDelta;
-  const turnPrompt = delta ? Math.max(delta.inputTokens, delta.cachedReadTokens ?? 0) : 0;
-  const isSingleCall = Boolean(delta && delta.outputTokens > 0 && turnPrompt + delta.outputTokens <= occupied);
-  const outputTokens = Math.min(occupied, isSingleCall ? delta!.outputTokens : replyEstimate);
-  const promptOccupied = Math.max(0, occupied - outputTokens);
-  const cacheRead = isSingleCall && delta?.cachedReadTokens && delta.cachedReadTokens > 0
-    ? Math.min(promptOccupied, delta.cachedReadTokens)
-    : 0;
-  output.usage.output = outputTokens;
-  output.usage.cacheRead = cacheRead;
-  output.usage.input = Math.max(0, promptOccupied - cacheRead);
+  // Pi uses totalTokens for the meter and input + cacheRead for silent
+  // overflow detection. Neither may carry Vibe's multi-call spend. ACP
+  // reports only combined occupancy, so estimate the visible reply portion
+  // and do not invent a cache split for the last model call, even when
+  // the turn-wide spend fits inside that occupancy.
+  output.usage.output = Math.min(occupied, replyEstimate);
+  output.usage.input = occupied - output.usage.output;
   output.usage.totalTokens = occupied;
 }
 
