@@ -309,6 +309,7 @@ function handlePrompt(message) {
 
   if (
     behavior === "provider-multi"
+    || behavior === "provider-estimated-fit"
     || behavior === "provider-context"
     || behavior === "provider-no-context"
     || behavior === "provider-split-usage"
@@ -329,7 +330,7 @@ function handlePrompt(message) {
       content: { type: "text", text: `reply ${turnCount}: ${promptText}` },
     });
     // Session-cumulative usage grows each turn so tests can verify delta accounting.
-    const large = behavior !== "provider-multi" && behavior !== "provider-split-usage";
+    const large = behavior === "provider-context" || behavior === "provider-no-context";
     const perTurnInput = large ? 1_302_686 : 100;
     const perTurnOutput = large ? 8_160 : 25;
     const perTurnCached = large ? 1_288_576 : 10;
@@ -342,7 +343,7 @@ function handlePrompt(message) {
     }
     update(sessionId, {
       sessionUpdate: "usage_update",
-      used: behavior === "provider-context" ? 32_000 : large ? 0 : 100 * turnCount,
+      used: behavior === "provider-context" ? 32_000 : large || behavior === "provider-estimated-fit" ? 0 : 100 * turnCount,
       size: 256_000,
       _meta: { promptTokens: inputTokens, completionTokens: outputTokens, cachedTokens: cachedReadTokens, totalTokens },
     });

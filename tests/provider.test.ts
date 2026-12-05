@@ -222,7 +222,7 @@ test("prompt renderers format cold transcripts and keep single-user deltas clean
   assert.notEqual(fp1, fp2);
 });
 
-for (const behavior of ["provider-context", "provider-no-context"]) {
+for (const behavior of ["provider-context", "provider-no-context", "provider-estimated-fit"]) {
   test(`${behavior}: Pi context does not count repeated model calls`, withTempDir(async (dir) => {
     const pool = new VibeSessionPool();
     try {
@@ -236,7 +236,8 @@ for (const behavior of ["provider-context", "provider-no-context"]) {
         ctx: authCtx({ VIBE_ACP_BIN: process.execPath }),
         signal: new AbortController().signal,
       });
-      const messages = [userMessage("A tiny prompt")];
+      const estimateFits = behavior === "provider-estimated-fit";
+      const messages = [userMessage(estimateFits ? "x".repeat(800) : "A tiny prompt")];
       const events = await collectEvents(provider.streamSimple!(fakeModel(), transcript(messages)));
       const done = events.at(-1);
       assert.equal(done?.type, "done");
@@ -244,14 +245,15 @@ for (const behavior of ["provider-context", "provider-no-context"]) {
       const expected = behavior === "provider-context"
         ? 32_000
         : [...messages, message].reduce((sum, entry) => sum + estimateTokens(entry), 0);
+      if (estimateFits) assert.ok(expected > 125); // The entire spend fits the estimate.
       assert.equal(calculateContextTokens(message.usage), expected);
       assert.equal(message.usage.input + message.usage.output, expected);
       assert.equal(message.usage.cacheRead, 0);
       assert.deepEqual(pool.getStatus(dir)?.cumulativeUsage, {
-        totalTokens: 1_310_846,
-        inputTokens: 1_302_686,
-        cachedReadTokens: 1_288_576,
-        outputTokens: 8_160,
+        totalTokens: estimateFits ? 125 : 1_310_846,
+        inputTokens: estimateFits ? 100 : 1_302_686,
+        cachedReadTokens: estimateFits ? 10 : 1_288_576,
+        outputTokens: estimateFits ? 25 : 8_160,
       });
     } finally {
       await pool.reset();
@@ -309,8 +311,10 @@ test("provider streams thinking, text, status, and reuses warm session with delt
   const msg2 = (done2 as Extract<AssistantMessageEvent, { type: "done" }>).message;
   assert.equal((msg2.content[1] as { text: string }).text, "reply 2: Second question");
   // Context grows even though the spend delta is the same as on turn 1.
-  assert.equal(msg2.usage.input + msg2.usage.output, 200);
+  assert.equal(msg2.usage.input + msg2.usage.cacheRead + msg2.usage.output, 200);
+  assert.equal(msg2.usage.output, estimateTokens(msg2));
   assert.equal(msg2.usage.cacheRead, 0);
+  assert.equal(pool.getStatus(dir)?.cumulativeUsage?.cachedReadTokens, 20);
   assert.equal(msg2.usage.totalTokens, 200);
   assert.equal(pool.getStatus(dir)?.cumulativeUsage?.totalTokens, 250);
 
