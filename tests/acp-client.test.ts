@@ -289,3 +289,56 @@ test("session/prompt still enforces its hard max ceiling even while activity kee
     await client.dispose();
   }
 });
+
+test("a paused inactivity deadline stops firing until the caller resumes it", async (t) => {
+  const agent = fakeAgent("hang");
+  t.after(agent.cleanup);
+  const client = connect(agent);
+  try {
+    const session = await client.newSession(agent.dir);
+    const pending = client.prompt(session.sessionId, "waiting on Pi", { timeoutMs: 120 });
+    pending.catch(() => undefined);
+
+    // The agent is blocked on this client, not going quiet: silence is expected
+    // for as long as the caller owns the wait, so the deadline must not fire.
+    const resume = client.pausePromptInactivity(session.sessionId);
+    const outcome = await Promise.race([
+      pending.then(() => "settled", () => "settled"),
+      delay(400).then(() => "still waiting"),
+    ]);
+    assert.equal(outcome, "still waiting", "a paused deadline fired anyway");
+
+    // Resuming re-arms it from scratch: the parked wait does not eat the window
+    // the agent gets to say something once it is working again.
+    resume();
+    await assert.rejects(pending, (error: unknown) => {
+      assert.ok(error instanceof AcpTimeoutError);
+      assert.match(error.message, /did not answer within 120ms/);
+      return true;
+    });
+  } finally {
+    await client.dispose();
+  }
+});
+
+test("pausing the inactivity deadline leaves the hard ceiling armed", async (t) => {
+  const agent = fakeAgent("hang");
+  t.after(agent.cleanup);
+  const client = connect(agent);
+  try {
+    const session = await client.newSession(agent.dir);
+    const pending = client.prompt(session.sessionId, "waiting on Pi", {
+      timeoutMs: 120,
+      maxTimeoutMs: 300,
+    });
+    client.pausePromptInactivity(session.sessionId);
+    await assert.rejects(pending, (error: unknown) => {
+      assert.ok(error instanceof AcpTimeoutError);
+      assert.equal(error.kind, "hard-cap");
+      assert.match(error.message, /hard time limit of 300ms/);
+      return true;
+    });
+  } finally {
+    await client.dispose();
+  }
+});
