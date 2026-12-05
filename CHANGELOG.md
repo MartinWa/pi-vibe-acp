@@ -2,6 +2,17 @@
 
 ## [Unreleased]
 
+- Reuse a warm agent only when it was launched the same way. The pool keyed
+  sessions by working directory alone, so a turn that asked for a different
+  `VIBE_ACP_BIN`, a different argument list, a different `PATH`/`HOME`/
+  `XDG_CONFIG_HOME`/`VIBE_HOME`, or a different ACP client name or version was
+  served by the agent already running from the old launch. The profile is now part of the
+  compatibility check, and a mismatched session is closed and disposed before
+  its replacement starts. The profile matches what the agent was actually
+  spawned with: an omitted `env` means `process.env`, and the client name is the
+  one `initialize` announced. Windows launch environment keys are compared
+  case-insensitively.
+
 - Keep each step's reasoning above its own text on multi-step provider turns.
   When Vibe reasons again after narrating a step, the open text block now closes
   before the next thinking block starts, so later text lands in its own block

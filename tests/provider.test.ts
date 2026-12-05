@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { copyFileSync, mkdtempSync, readFileSync, rmSync, symlinkSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -23,6 +23,7 @@ import {
   fingerprintMessages,
   renderColdPrompt,
   renderDeltaPrompt,
+  describeLaunch,
   VibeSessionPool,
 } from "../extensions/lib/provider-session.js";
 import { reconcileTurnUsage, subtractUsage } from "../extensions/lib/vibe.js";
@@ -881,6 +882,266 @@ test("prewarm and turn racing still use one agent", withTempDir(async (dir) => {
   } finally {
     await pool.reset();
   }
+}));
+
+/** Pids of the agents a spawn log recorded, oldest first. */
+function spawnPids(path: string): number[] {
+  try {
+    return readFileSync(path, "utf8")
+      .trim()
+      .split("\n")
+      .filter(Boolean)
+      .map((line) => (JSON.parse(line) as { pid: number }).pid);
+  } catch {
+    return [];
+  }
+}
+
+function isAlive(pid: number): boolean {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+test("a different executable replaces the warm worker instead of reusing it", withTempDir(async (dir) => {
+  const spawnLog = join(dir, "spawns.log");
+  const reportPath = join(dir, "report.json");
+  // A second path to the same program: what changes is how the agent was
+  // launched, which is the thing a running process cannot be talked out of.
+  const otherBinary = join(dir, process.platform === "win32" ? "node-alias.exe" : "node-alias");
+  if (process.platform === "win32") copyFileSync(process.execPath, otherBinary);
+  else symlinkSync(process.execPath, otherBinary);
+
+  const pool = new VibeSessionPool();
+  const spec = {
+    cwd: dir,
+    model: "fake-one",
+    permission: "deny" as const,
+    command: process.execPath,
+    args: [
+      FAKE_AGENT,
+      "--behavior",
+      "provider-multi",
+      "--report",
+      reportPath,
+      "--spawn-log",
+      spawnLog,
+    ],
+  };
+
+  try {
+    await pool.prewarm({ ...spec, messages: [] });
+    const warmed = pool.getStatus(dir);
+    assert.ok(warmed, "prewarm left a session ready");
+
+    const reused = await pool.runTurn({
+      ...spec,
+      messages: [systemMessage("Stay brief."), userMessage("First question")],
+    });
+    assert.equal(spawnCount(spawnLog), 1, "the matching launch was not adopted");
+    assert.equal(pool.getStatus(dir)?.sessionId, warmed.sessionId);
+    assert.match(reused.text, /reply 1:/);
+
+    // Same workspace, same args, different program. The warm agent was spawned
+    // by the old executable, so it must be replaced, not reused.
+    const replaced = await pool.runTurn({
+      ...spec,
+      command: otherBinary,
+      messages: [systemMessage("Stay brief."), userMessage("Second question")],
+    });
+
+    assert.equal(spawnCount(spawnLog), 2, "the agent launched for the old executable was reused");
+    // Turn numbers restart because a new process is answering.
+    assert.match(replaced.text, /reply 1: Second question/);
+
+    const pids = spawnPids(spawnLog);
+    await waitFor(() => !isAlive(pids[0]!), "the replaced worker to exit");
+  } finally {
+    await pool.reset();
+  }
+
+  // Disposal closes the ACP session before the process goes away.
+  const report = JSON.parse(readFileSync(reportPath, "utf8")) as { closeSession: boolean };
+  assert.equal(report.closeSession, true);
+}));
+
+test("a different launch environment replaces the warm worker instead of reusing it", withTempDir(async (dir) => {
+  const spawnLog = join(dir, "spawns.log");
+  const reportPath = join(dir, "report.json");
+  const pool = new VibeSessionPool();
+  // `HOME` decides which Vibe configuration the agent opens, so a warm agent
+  // started under another one is not the agent this turn asked for.
+  const homeA = join(dir, "home-a");
+  const homeB = join(dir, "home-b");
+  const envA = { ...process.env, HOME: homeA };
+  const envB = { ...process.env, HOME: homeB };
+  const spec = {
+    cwd: dir,
+    model: "fake-one",
+    permission: "deny" as const,
+    command: process.execPath,
+    args: [
+      FAKE_AGENT,
+      "--behavior",
+      "provider-multi",
+      "--report",
+      reportPath,
+      "--spawn-log",
+      spawnLog,
+    ],
+  };
+
+  try {
+    await pool.prewarm({ ...spec, env: envA, messages: [] });
+    const warmed = pool.getStatus(dir);
+    assert.ok(warmed, "prewarm left a session ready");
+
+    // The same environment must still be adopted: the fingerprint has to be
+    // stable, not merely different every time it is computed.
+    await pool.runTurn({
+      ...spec,
+      env: envA,
+      messages: [systemMessage("Stay brief."), userMessage("First question")],
+    });
+    assert.equal(spawnCount(spawnLog), 1, "an unchanged environment was treated as a new launch");
+    assert.equal(pool.getStatus(dir)?.sessionId, warmed.sessionId);
+
+    const replacement = await pool.runTurn({
+      ...spec,
+      env: envB,
+      messages: [systemMessage("Stay brief."), userMessage("Second question")],
+    });
+    assert.equal(spawnCount(spawnLog), 2, "the agent launched under the old environment was reused");
+    assert.match(replacement.text, /reply 1: Second question/, "the old agent answered the new turn");
+
+    await pool.prewarm({ ...spec, env: { ...envB, VIBE_HOME: join(dir, "vibe-home") }, messages: [] });
+    assert.equal(spawnCount(spawnLog), 3, "prewarm ignored the new Vibe config root");
+
+    const pids = spawnPids(spawnLog);
+    await waitFor(() => pids.slice(0, 2).every((pid) => !isAlive(pid)), "the replaced workers to exit");
+  } finally {
+    await pool.reset();
+  }
+}));
+
+test("an omitted environment is the same launch as the process environment", withTempDir(async (dir) => {
+  const spawnLog = join(dir, "spawns.log");
+  const reportPath = join(dir, "report.json");
+  const pool = new VibeSessionPool();
+  const spec = {
+    cwd: dir,
+    model: "fake-one",
+    permission: "deny" as const,
+    command: process.execPath,
+    args: [
+      FAKE_AGENT,
+      "--behavior",
+      "provider-multi",
+      "--report",
+      reportPath,
+      "--spawn-log",
+      spawnLog,
+    ],
+  };
+
+  try {
+    // `AcpClient` spawns with `options.env ?? process.env`, so no environment
+    // and the explicit process environment describe the same launch.
+    await pool.prewarm({ ...spec, messages: [] });
+    await pool.runTurn({
+      ...spec,
+      env: { ...process.env },
+      messages: [systemMessage("Stay brief."), userMessage("First question")],
+    });
+    assert.equal(spawnCount(spawnLog), 1, "an omitted environment looked like a different launch");
+
+    // And the other way round, so neither spelling is special-cased.
+    await pool.runTurn({
+      ...spec,
+      messages: [systemMessage("Stay brief."), userMessage("Second question")],
+    });
+    assert.equal(spawnCount(spawnLog), 1, "dropping the explicit environment replaced the worker");
+  } finally {
+    await pool.reset();
+  }
+}));
+
+test("launch profiles distinguish missing and empty search paths", () => {
+  assert.notEqual(describeLaunch({ env: {} }), describeLaunch({ env: { PATH: "" } }));
+});
+
+test("launch profiles use Windows PATH casing and duplicate precedence", {
+  skip: process.platform !== "win32",
+}, () => {
+  const withPath = (path: string) => describeLaunch({ env: { Path: path } });
+  assert.equal(withPath("first"), describeLaunch({ env: { PATH: "first" } }));
+  assert.notEqual(withPath("first"), withPath("second"));
+  assert.equal(withPath("first"), describeLaunch({ env: { Path: "ignored", PATH: "first" } }));
+});
+
+test("a changed ACP client version is a different launch", () => {
+  assert.equal(describeLaunch({}), describeLaunch({ clientVersion: "unknown" }));
+  assert.notEqual(describeLaunch({ clientVersion: "1" }), describeLaunch({ clientVersion: "2" }));
+});
+
+test("a different ACP client name replaces the warm worker instead of reusing it", withTempDir(async (dir) => {
+  const spawnLog = join(dir, "spawns.log");
+  const reportPath = join(dir, "report.json");
+  const pool = new VibeSessionPool();
+  // The client name is negotiated at `initialize`, so it is part of the launch
+  // profile rather than something a running session can be told again.
+  const envWith = (name: string) => ({ ...process.env, PI_VIBE_ACP_CLIENT_NAME: name });
+  const spec = {
+    cwd: dir,
+    model: "fake-one",
+    permission: "deny" as const,
+    command: process.execPath,
+    args: [
+      FAKE_AGENT,
+      "--behavior",
+      "provider-multi",
+      "--report",
+      reportPath,
+      "--spawn-log",
+      spawnLog,
+    ],
+  };
+
+  try {
+    await pool.prewarm({ ...spec, env: envWith("pi-first"), messages: [] });
+    await pool.runTurn({
+      ...spec,
+      env: envWith("pi-first"),
+      messages: [systemMessage("Stay brief."), userMessage("First question")],
+    });
+    assert.equal(spawnCount(spawnLog), 1, "an unchanged client name replaced the worker");
+
+    const replaced = await pool.runTurn({
+      ...spec,
+      env: envWith("pi-second"),
+      messages: [systemMessage("Stay brief."), userMessage("Second question")],
+    });
+    assert.equal(spawnCount(spawnLog), 2, "the agent that introduced itself as another client was reused");
+    // Turn numbers restart because a new process is answering.
+    assert.match(replaced.text, /reply 1: Second question/);
+
+    const pids = spawnPids(spawnLog);
+    await waitFor(() => !isAlive(pids[0]!), "the replaced worker to exit");
+  } finally {
+    await pool.reset();
+  }
+
+  const report = JSON.parse(readFileSync(reportPath, "utf8")) as {
+    initialize: { clientInfo?: { name?: string } } | null;
+  };
+  assert.equal(
+    report.initialize?.clientInfo?.name,
+    "pi-second",
+    "the replacement did not announce the new client name",
+  );
 }));
 
 test("a turn can be cancelled while waiting for prewarm", withTempDir(async (dir) => {

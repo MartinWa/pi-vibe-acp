@@ -406,6 +406,18 @@ test("Vibe's write and command become Pi tool calls, and Pi's results answer the
       content: "written by the client\n",
     });
 
+    // A speculative prewarm with different launch options must not tear down
+    // the agent that is waiting for Pi's tool result.
+    await pool.prewarm({
+      cwd: dir,
+      command: process.execPath,
+      args: [FAKE_AGENT, "--behavior", "client-tools", "--report", reportPath],
+      clientName: "changed-client",
+      model: model.id,
+      permission: "approve",
+      messages: [],
+    });
+
     // Turn 2: Pi reports the write, so Vibe proceeds to run its command.
     const second = doneMessage(
       await collectEvents(

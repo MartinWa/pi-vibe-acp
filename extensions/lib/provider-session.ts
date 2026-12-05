@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import type { AssistantMessage, Message, ToolResultMessage } from "@earendil-works/pi-ai";
-import { AcpAbortError, AcpClient } from "./acp-client.js";
+import { AcpAbortError, AcpClient, resolveCommand } from "./acp-client.js";
 import {
   planClientRequest,
   settleClientResult,
@@ -126,6 +126,11 @@ interface WarmSession {
   active?: ActiveTurnCallbacks;
   /** Fingerprint of the client tools this session was created with. */
   bridgeKey: string;
+  /**
+   * Fingerprint of how this agent was started. A warm session is a running
+   * process: only a turn that would have spawned the same one may adopt it.
+   */
+  launchKey: string;
   terminals: TerminalRegistry;
   /** Shadow calls Pi has been asked to run and has not reported on yet. */
   parks: Map<string, ParkedCall>;
@@ -156,6 +161,17 @@ const IDLE_REPORT_MS = 10_000;
 const IDLE_POLL_MS = 500;
 
 const DEFAULT_PROVIDER_TIMEOUT_MS = 900_000;
+
+/**
+ * Environment that decides *where* the agent starts from, not how it behaves.
+ *
+ * Deliberately not the whole environment: a warm session is already running,
+ * and hashing every variable would rebuild it over changes that had their
+ * effect at spawn time and cannot apply retroactively. These are the ones that
+ * pick a different program or a different configuration for it.
+ */
+const LAUNCH_ENV_NAMES = ["PATH", "HOME", "XDG_CONFIG_HOME", "VIBE_HOME"] as const;
+
 /**
  * Deadline for a turn that delegates actions to Pi. A write or command may wait
  * on a human approval, so the ordinary turn deadline would fire mid-thought.
@@ -172,6 +188,17 @@ type TurnBoundary =
  * conversations reuse Vibe's live session and only send incremental deltas.
  */
 export class VibeSessionPool {
+  /**
+   * Warm sessions, one per workspace, with no cap on how many are retained.
+   *
+   * Bounding this is a deliberate follow-up rather than an oversight. Eviction
+   * has to dispose an agent the current turn never touched, and disposal
+   * restores the model and thinking levels that session wrote to Vibe's global
+   * `config.toml` — state shared with whichever workers stay behind. That
+   * restore has to stop crossing worker lifetimes before the pool can evict
+   * safely, and a candidate list built before an `await` can go stale while the
+   * other workspace starts a turn.
+   */
   private readonly sessions = new Map<string, WarmSession>();
   /** Per-workspace turn chain: one ACP session cannot serve two prompts at once. */
   private readonly queues = new Map<string, Promise<unknown>>();
@@ -217,13 +244,15 @@ export class VibeSessionPool {
    */
   prewarm(options: VibeProviderTurnOptions): Promise<void> {
     const cwd = options.cwd;
-    if (this.sessions.has(cwd)) {
+    const launchKey = describeLaunch(options);
+    const existing = this.sessions.get(cwd);
+    if (existing?.launchKey === launchKey) {
       debugLog("prewarm.skipped", { cwd, reason: "session-exists", model: options.model });
       return Promise.resolve();
     }
-    // A turn owns this workspace: it will find the warm session or make one,
-    // and a second agent in the same cwd would race the first.
-    if (this.queues.has(cwd)) {
+    // A queued or parked turn still owns this workspace. In particular, a
+    // parked prompt is waiting on Pi even after its turn leaves the queue.
+    if (this.queues.has(cwd) || existing?.pending) {
       debugLog("prewarm.skipped", { cwd, reason: "turn-in-flight", model: options.model });
       return Promise.resolve();
     }
@@ -244,7 +273,14 @@ export class VibeSessionPool {
   }
 
   private async prewarmNow(options: VibeProviderTurnOptions, signal: AbortSignal): Promise<void> {
+    if (signal.aborted) return;
     assertDirectory(options.cwd);
+    // Nothing is using it and it was launched differently: it can never serve
+    // this workspace's turns, so replace it instead of warming beside it.
+    const stale = this.sessions.get(options.cwd);
+    if (stale) await this.dropSession(options.cwd, stale);
+    if (signal.aborted) return;
+
     const startedAt = Date.now();
     const session = await this.createSession({ ...options, signal }, describeBridge(options.capabilities));
     debugLog("prewarm.ready", { cwd: options.cwd, ms: Date.now() - startedAt });
@@ -298,6 +334,7 @@ export class VibeSessionPool {
 
     const systemPrompt = options.systemPrompt?.trim() ?? "";
     const bridgeKey = describeBridge(options.capabilities);
+    const launchKey = describeLaunch(options);
 
     let session: WarmSession | undefined;
     let promptText: string | undefined;
@@ -312,6 +349,9 @@ export class VibeSessionPool {
       // A resumed turn still runs under the capabilities negotiated at
       // `initialize`. If Pi's toolset changed since the park, the agent could
       // hand back an action this turn can no longer execute, so rebuild instead.
+      // The launch profile is not part of this check: answering a request the
+      // running agent already made spawns nothing, so how it was launched is
+      // irrelevant until the next prompt. The reuse path below does check it.
       if (deliveries.length > 0 && waiting.bridgeKey === bridgeKey) {
         session = waiting;
         reusedSession = true;
@@ -328,8 +368,10 @@ export class VibeSessionPool {
     if (!session) {
       const current = this.sessions.get(options.cwd);
       // A different tool set means a different delegation contract, which can
-      // only be negotiated at `initialize`.
-      const compatible = current !== undefined && current.bridgeKey === bridgeKey;
+      // only be negotiated at `initialize`; a different launch means a different
+      // program, which no amount of negotiation can turn into this one.
+      const compatible =
+        current !== undefined && current.bridgeKey === bridgeKey && current.launchKey === launchKey;
       // Opened ahead of the first turn and never prompted: there is no
       // conversation to reconcile, so adopt the running agent and send a cold
       // prompt. Disposing it here would throw away the handshake we prewarmed.
@@ -348,6 +390,12 @@ export class VibeSessionPool {
         promptText = renderDeltaPrompt(deltaMessages);
       } else {
         if (current) {
+          debugLog("session.replaced", {
+            cwd: options.cwd,
+            sessionId: current.sessionId,
+            bridgeChanged: current.bridgeKey !== bridgeKey,
+            launchChanged: current.launchKey !== launchKey,
+          });
           this.sessions.delete(options.cwd);
           await disposeSession(current);
         }
@@ -700,6 +748,8 @@ export class VibeSessionPool {
     let sessionRef: WarmSession | undefined;
     let authMethodCount = 0;
     const terminals = new TerminalRegistry();
+    const launchKey = describeLaunch(options);
+    const clientName = effectiveClientName(options);
 
     const client = new AcpClient({
       command: options.command,
@@ -759,9 +809,9 @@ export class VibeSessionPool {
     try {
       const init = await client.initialize(
         {
-          name: options.clientName ?? options.env?.PI_VIBE_ACP_CLIENT_NAME ?? "pi",
+          name: clientName,
           title: "Pi",
-          version: options.clientVersion ?? "unknown",
+          version: effectiveClientVersion(options),
         },
         { signal: options.signal },
       );
@@ -787,6 +837,7 @@ export class VibeSessionPool {
         initial: { model: applied.model, thinking: applied.thinking },
         applied,
         bridgeKey,
+        launchKey,
         terminals,
         parks: new Map(),
         parkQueue: [],
@@ -868,6 +919,67 @@ export function describeBridge(capabilities: AcpClientCapabilities | undefined):
   if (capabilities.fs?.writeTextFile) parts.push("write");
   if (capabilities.terminal) parts.push("terminal");
   return parts.join(",");
+}
+
+/**
+ * The environment the agent actually runs under.
+ *
+ * `AcpClient` spawns with `options.env ?? process.env`, so an omitted environment
+ * means the bridge's own, not an empty one. Reading the option directly would
+ * make those two spellings look like different launches.
+ */
+function effectiveEnv(options: Pick<VibeProviderTurnOptions, "env">): NodeJS.ProcessEnv {
+  return options.env ?? process.env;
+}
+
+/**
+ * The client name announced at `initialize`, resolved the same way the agent's
+ * environment is. It is negotiated once, so a different name is a different
+ * client to the agent and cannot be re-announced on a running session.
+ */
+function effectiveClientName(
+  options: Pick<VibeProviderTurnOptions, "clientName" | "env">,
+): string {
+  return options.clientName ?? readLaunchEnv(effectiveEnv(options), "PI_VIBE_ACP_CLIENT_NAME") ?? "pi";
+}
+
+function effectiveClientVersion(options: Pick<VibeProviderTurnOptions, "clientVersion">): string {
+  return options.clientVersion ?? "unknown";
+}
+
+function readLaunchEnv(env: NodeJS.ProcessEnv, name: string): string | undefined {
+  if (process.platform !== "win32") return env[name];
+  // Match spawn: Windows keys are case insensitive, but plain JS objects are
+  // not. When both casing variants are present, spawn keeps the first sorted key.
+  let first: string | undefined;
+  for (const key in env) {
+    if (key.toUpperCase() === name && (first === undefined || key < first)) first = key;
+  }
+  return first === undefined ? undefined : env[first];
+}
+
+/**
+ * Fingerprint how the agent would be launched: the program, its arguments, the
+ * environment that decides which program and configuration resolve, and the
+ * client identity negotiated at `initialize`.
+ *
+ * Two turns with the same transcript and tools but a different binary are still
+ * two different agents, and a warm session started the wrong way cannot be
+ * corrected after the fact — its `initialize` and `session/new` already ran
+ * against the old launch.
+ */
+export function describeLaunch(
+  options: Pick<VibeProviderTurnOptions, "command" | "args" | "env" | "clientName" | "clientVersion">,
+): string {
+  const env = effectiveEnv(options);
+  const profile = [
+    resolveCommand(options.command),
+    options.args ?? [],
+    LAUNCH_ENV_NAMES.map((name) => readLaunchEnv(env, name) ?? null),
+    effectiveClientName(options),
+    effectiveClientVersion(options),
+  ];
+  return createHash("sha256").update(JSON.stringify(profile)).digest("hex");
 }
 
 /**
