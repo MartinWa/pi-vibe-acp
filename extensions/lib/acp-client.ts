@@ -31,11 +31,15 @@ export class AcpError extends Error {
 
 export class AcpTimeoutError extends AcpError {
   readonly method: string;
+  readonly kind: "response" | "hard-cap";
 
-  constructor(method: string, timeoutMs: number) {
-    super(`${method} did not answer within ${formatTimeout(timeoutMs)}`);
+  constructor(method: string, timeoutMs: number, kind: "response" | "hard-cap" = "response") {
+    super(kind === "hard-cap"
+      ? `${method} reached its hard time limit of ${formatTimeout(timeoutMs)}`
+      : `${method} did not answer within ${formatTimeout(timeoutMs)}`);
     this.name = "AcpTimeoutError";
     this.method = method;
+    this.kind = kind;
   }
 }
 
@@ -386,7 +390,7 @@ export class AcpClient {
           if (maxTimeoutMs > 0) {
             pending.maxTimer = setTimeout(() => {
               debugLog("acp.timeout.max", { method, timeoutMs: maxTimeoutMs });
-              settle(() => reject(new AcpTimeoutError(method, maxTimeoutMs)));
+              settle(() => reject(new AcpTimeoutError(method, maxTimeoutMs, "hard-cap")));
             }, maxTimeoutMs);
             pending.maxTimer.unref?.();
           }
@@ -557,8 +561,8 @@ export class AcpClient {
     method: string,
     params: unknown,
   ): Promise<void> {
-    this.touchActivity((params as { sessionId?: string } | undefined)?.sessionId);
     if (method === CLIENT_METHODS.requestPermission) {
+      this.touchActivity((params as AcpPermissionRequest | undefined)?.sessionId);
       let outcome: AcpPermissionOutcome = { outcome: "cancelled" };
       try {
         const request = params as AcpPermissionRequest;
@@ -572,6 +576,7 @@ export class AcpClient {
     }
 
     if (isClientToolMethod(method)) {
+      this.touchActivity((params as { sessionId?: string } | undefined)?.sessionId);
       await this.onClientToolRequest(id, method, params);
       return;
     }
@@ -657,12 +662,9 @@ export class AcpClient {
   }
 
   private touchActivity(sessionId?: string): void {
+    if (!sessionId) return;
     for (const pending of this.pending.values()) {
-      if (!pending.resetTimer) continue;
-      if (sessionId && pending.activitySessionId && pending.activitySessionId !== sessionId) {
-        continue;
-      }
-      pending.resetTimer();
+      if (pending.activitySessionId === sessionId) pending.resetTimer?.();
     }
   }
 

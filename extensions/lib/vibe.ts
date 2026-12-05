@@ -710,6 +710,9 @@ export function explainTurnError(
       case AGENT_METHODS.setSessionMode:
         return new VibeAcpError(`${error.message}. Vibe did not finish applying its session settings.`);
       case AGENT_METHODS.prompt:
+        if (error.kind === "hard-cap") {
+          return new VibeAcpError(`${error.message}. Retry with a smaller task.`);
+        }
         break;
       default:
         return new VibeAcpError(error.message);

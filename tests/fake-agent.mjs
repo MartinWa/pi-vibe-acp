@@ -395,14 +395,18 @@ function handlePrompt(message) {
     return;
   }
 
-  if (behavior === "keepalive-updates") {
+  if (behavior === "keepalive-updates" || behavior === "keepalive-sessionless") {
     let count = 0;
     const iv = setInterval(() => {
       count += 1;
-      update(sessionId, {
-        sessionUpdate: "agent_message_chunk",
-        content: { type: "text", text: "." },
-      });
+      if (behavior === "keepalive-sessionless") {
+        send({ jsonrpc: "2.0", id: 3000 + count, method: "unrelated/ping", params: {} });
+      } else {
+        update(sessionId, {
+          sessionUpdate: "agent_message_chunk",
+          content: { type: "text", text: "." },
+        });
+      }
       if (count >= 6) {
         clearInterval(iv);
         respond(message.id, {

@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { existsSync } from "node:fs";
 import { test } from "node:test";
 import { AcpAbortError, AcpClient, AcpTimeoutError, resolveCommand } from "../extensions/lib/acp-client.js";
+import { explainTurnError } from "../extensions/lib/vibe.js";
 import { supportsSessionClose } from "../extensions/lib/protocol.js";
 import { fakeAgent, delay, waitFor } from "./helpers.js";
 
@@ -228,6 +229,19 @@ test("session/prompt resets its inactivity deadline on incoming agent requests",
   }
 });
 
+test("sessionless requests do not reset a prompt's inactivity deadline", async (t) => {
+  const agent = fakeAgent("keepalive-sessionless");
+  t.after(agent.cleanup);
+  const client = connect(agent);
+  try {
+    const session = await client.newSession(agent.dir);
+    // The agent keeps sending requests every 80ms and answers at ~480ms.
+    await assert.rejects(client.prompt(session.sessionId, "silent session", { timeoutMs: 200 }), AcpTimeoutError);
+  } finally {
+    await client.dispose();
+  }
+});
+
 test("aborting session/prompt prevents subsequent session/update notifications from re-arming the timeout", async (t) => {
   const agent = fakeAgent("keepalive-abort");
   t.after(agent.cleanup);
@@ -238,6 +252,7 @@ test("aborting session/prompt prevents subsequent session/update notifications f
     const pending = client.prompt(session.sessionId, "abort me", {
       signal: controller.signal,
       timeoutMs: 80,
+      maxTimeoutMs: 100,
     });
     setTimeout(() => controller.abort(), 40);
     await assert.rejects(pending, AcpAbortError);
@@ -263,7 +278,10 @@ test("session/prompt still enforces its hard max ceiling even while activity kee
       }),
       (error: unknown) => {
         assert.ok(error instanceof AcpTimeoutError);
-        assert.match(error.message, /session\/prompt did not answer within 250ms/);
+        assert.match(error.message, /session\/prompt reached its hard time limit of 250ms/);
+        const explained = explainTurnError(error, 0, { silentMs: 10, stage: "agent_message_chunk" });
+        assert.match(explained.message, /hard time limit of 250ms/);
+        assert.doesNotMatch(explained.message, /no update|Nothing is coming|timeoutSeconds/);
         return true;
       },
     );

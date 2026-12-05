@@ -2,10 +2,9 @@
 
 ## [Unreleased]
 
-- Reset `session/prompt`'s inactivity timeout whenever the agent sends
-  `session/update` notifications or incoming requests for that session, so long
-  active turns are no longer cut off mid-work while a 2h hard ceiling still
-  bounds a chatty-but-wedged agent.
+- Reset `session/prompt`'s inactivity timeout on updates and supported requests
+  for the same session. A separate 2h hard limit stops prompts even if the
+  agent stays active and reports that limit separately from inactivity.
 
 ## [0.3.5] - 2026-12-02
 
