@@ -58,6 +58,8 @@ const STDERR_TAIL_BYTES = 8 * 1024;
 // supply their own budget and session close has its own shorter deadline.
 const DEFAULT_REQUEST_TIMEOUT_MS = 30_000;
 const DEFAULT_ABORT_GRACE_MS = 5_000;
+/** Hard wall-clock ceiling for an active prompt whose inactivity timer keeps resetting. */
+const DEFAULT_PROMPT_MAX_TIMEOUT_MS = 2 * 60 * 60 * 1_000;
 const TERMINATE_GRACE_MS = 2_500;
 
 /** Command to spawn. A blank override means "not set", not "spawn nothing". */
@@ -125,6 +127,7 @@ interface PendingRequest {
   resolve: (value: unknown) => void;
   reject: (error: Error) => void;
   timer?: NodeJS.Timeout;
+  maxTimer?: NodeJS.Timeout;
   abortGraceTimer?: NodeJS.Timeout;
   cleanup?: () => void;
   activitySessionId?: string;
@@ -134,6 +137,8 @@ interface PendingRequest {
 interface RequestOptions {
   signal?: AbortSignal;
   timeoutMs?: number;
+  /** Hard upper bound when `resetOnActivity` keeps extending `timeoutMs`. */
+  maxTimeoutMs?: number;
   /** Notification sent to the agent when `signal` aborts (e.g. session/cancel). */
   cancelMethod?: string;
   cancelParams?: Record<string, unknown>;
@@ -302,14 +307,21 @@ export class AcpClient {
   async prompt(
     sessionId: string,
     text: string,
-    options: { signal?: AbortSignal; timeoutMs?: number } = {},
+    options: { signal?: AbortSignal; timeoutMs?: number; maxTimeoutMs?: number } = {},
   ): Promise<AcpPromptResult> {
+    const maxTimeoutMs =
+      options.maxTimeoutMs !== undefined
+        ? options.maxTimeoutMs
+        : options.timeoutMs === 0
+          ? 0
+          : Math.max(DEFAULT_PROMPT_MAX_TIMEOUT_MS, options.timeoutMs ?? 0);
     return this.request<AcpPromptResult>(
       AGENT_METHODS.prompt,
       { sessionId, prompt: [{ type: "text", text }] },
       {
         signal: options.signal,
         timeoutMs: options.timeoutMs,
+        maxTimeoutMs,
         cancelMethod: AGENT_METHODS.cancel,
         cancelParams: { sessionId },
         resetOnActivity: true,
@@ -366,9 +378,18 @@ export class AcpClient {
         pending.timer.unref?.();
       };
 
+      const maxTimeoutMs = options.maxTimeoutMs ?? 0;
+
       if (timeoutMs > 0) {
         if (options.resetOnActivity) {
           pending.resetTimer = armTimer;
+          if (maxTimeoutMs > 0) {
+            pending.maxTimer = setTimeout(() => {
+              debugLog("acp.timeout.max", { method, timeoutMs: maxTimeoutMs });
+              settle(() => reject(new AcpTimeoutError(method, maxTimeoutMs)));
+            }, maxTimeoutMs);
+            pending.maxTimer.unref?.();
+          }
         }
         armTimer();
       }
@@ -384,7 +405,9 @@ export class AcpClient {
           // After cancellation starts, only the grace window should time out
           // this request; the original deadline can no longer win the race.
           if (pending.timer) clearTimeout(pending.timer);
+          if (pending.maxTimer) clearTimeout(pending.maxTimer);
           pending.timer = undefined;
+          pending.maxTimer = undefined;
           pending.resetTimer = undefined;
           try {
             this.send({
@@ -646,9 +669,11 @@ export class AcpClient {
   private clearPending(id: JsonRpcId, pending: PendingRequest): void {
     this.pending.delete(id);
     if (pending.timer) clearTimeout(pending.timer);
+    if (pending.maxTimer) clearTimeout(pending.maxTimer);
     if (pending.abortGraceTimer) clearTimeout(pending.abortGraceTimer);
     pending.cleanup?.();
     pending.timer = undefined;
+    pending.maxTimer = undefined;
     pending.abortGraceTimer = undefined;
     pending.cleanup = undefined;
     pending.resetTimer = undefined;

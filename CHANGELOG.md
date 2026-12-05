@@ -1,5 +1,12 @@
 # Changelog
 
+## [Unreleased]
+
+- Reset `session/prompt`'s inactivity timeout whenever the agent sends
+  `session/update` notifications or incoming requests for that session, so long
+  active turns are no longer cut off mid-work while a 2h hard ceiling still
+  bounds a chatty-but-wedged agent.
+
 ## [0.3.5] - 2026-12-02
 
 - Token counts no longer understate every turn after the first. `vibe-acp`

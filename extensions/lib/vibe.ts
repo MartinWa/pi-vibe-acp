@@ -726,7 +726,7 @@ export function explainTurnError(
         : "";
     return new VibeAcpError(
       `${error.message}${quiet}. Nothing is coming from vibe-acp: stop the turn and retry. ` +
-        "If this really is a long task, raise timeoutSeconds.",
+        "If the agent legitimately pauses longer between updates, raise timeoutSeconds.",
     );
   }
   const message = error instanceof Error ? error.message : String(error);

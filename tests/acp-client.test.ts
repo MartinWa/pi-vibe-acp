@@ -247,3 +247,27 @@ test("aborting session/prompt prevents subsequent session/update notifications f
     await client.dispose();
   }
 });
+
+test("session/prompt still enforces its hard max ceiling even while activity keeps arriving", async (t) => {
+  const agent = fakeAgent("keepalive-updates");
+  t.after(agent.cleanup);
+  const client = connect(agent);
+  try {
+    const session = await client.newSession(agent.dir);
+    // Updates arrive every 80ms (keeping the 200ms inactivity timer alive),
+    // but the 250ms hard ceiling must still terminate the prompt.
+    await assert.rejects(
+      client.prompt(session.sessionId, "chatty forever", {
+        timeoutMs: 200,
+        maxTimeoutMs: 250,
+      }),
+      (error: unknown) => {
+        assert.ok(error instanceof AcpTimeoutError);
+        assert.match(error.message, /session\/prompt did not answer within 250ms/);
+        return true;
+      },
+    );
+  } finally {
+    await client.dispose();
+  }
+});
